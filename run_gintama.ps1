@@ -34,7 +34,6 @@ if ($Play) {
         Set-Content -Path $Marker -Value $GameDir
     }
     if (-not $env:BB_LAYER_MEMORY) { $env:BB_LAYER_MEMORY = "0" }
-    if (-not $env:BB_UPSCALER) { $env:BB_UPSCALER = "none" }
     $argsList = @(
         (Join-Path $OutDir "boot-linked.bin"),
         "--play",

@@ -316,12 +316,14 @@ void Load() {
         }
     }
     const std::pair<const char*, const char*> env_keys[] = {
-        {"BB_FSR_SHARPNESS", "sharpness"},        {"BB_JITTER", "jitter"},
-        {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
-        {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
-        {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
-        {"BB_FRAME_GEN", "frame_generation"},       {"BB_FRAME_GEN_MULTIPLIER", "frame_generation_multiplier"},
-        {"BB_LOW_LATENCY", "low_latency"},
+        {"BB_SHARPEN", "sharpen"},                {"BB_FSR_SHARPNESS", "sharpness"},
+        {"BB_JITTER", "jitter"},                  {"BB_REACTIVE", "reactive"},
+        {"BB_REACTIVE_SCALE", "reactive_scale"},  {"BB_REACTIVE_THRESHOLD", "reactive_threshold"},
+        {"BB_REACTIVE_MAX", "reactive_max"},      {"BB_UPSCALE_PRESET", "preset"},
+        {"BB_OBJECT_MOTION", "object_motion"},    {"BB_FRAME_GEN", "frame_generation"},
+        {"BB_FRAME_GEN_MULTIPLIER", "frame_generation_multiplier"},
+        {"BB_LOW_LATENCY", "low_latency"},        {"BB_FSR4_MODEL", "fsr4_model"},
+        {"BB_TEXTURE_QUALITY", "texture_quality"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {

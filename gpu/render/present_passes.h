@@ -17,8 +17,10 @@ public:
         float gamma = 1.0f;
         u32 hdr = 0;
         u32 srgb_input = 0;
-        /// RCAS strength (0: none) on the finished frame: sharpening without an upscaler.
+        /// RCAS strength (0: none) on the finished frame.
         float sharpen = 0.0f;
+        /// Spatial AMD FSR 1.0 EASU (12-tap edge-adaptive Lanczos-2) when > 0.
+        u32 fsr1_easu = 0;
     };
 
     EncodePass(vk::Device device, vk::Format output_format);

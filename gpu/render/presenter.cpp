@@ -307,15 +307,30 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     shown_aspect.store(float(source_size.width) / float(source_size.height),
                        std::memory_order_relaxed);
 
+    const bool presenter_fsr1 = !upscaled && BbSettings::Get().upscaler == BbSettings::UpscalerFsr1;
+    const bool presenter_sharpen = !upscaled && (presenter_fsr1 || BbSettings::Get().sharpen);
     const EncodePass::Settings encode{
         .gamma = gamma.load(std::memory_order_relaxed),
         .hdr = hdr.load(std::memory_order_relaxed),
         .srgb_input = attribute.attrib.pixel_format == BbVideoOut::PixelFormat::A2R10G10B10Srgb,
-        // Sharpening without an upscaler (the upscalers sharpen their own output).
-        .sharpen = BbSettings::Get().upscaler == BbSettings::UpscalerOff && BbSettings::Get().sharpen
-                       ? std::clamp(BbSettings::Get().sharpness.load(), 0.0f, 2.0f)
-                       : 0.0f,
+        // RCAS sharpening on the finished frame whenever the temporal upscaler didn't handle it.
+        .sharpen = presenter_sharpen ? std::clamp(BbSettings::Get().sharpness.load(), 0.0f, 2.0f) : 0.0f,
+        // Spatial AMD FSR 1.0 EASU on the presenter pass for generic/non-temporal upscaling.
+        .fsr1_easu = presenter_fsr1 ? 1u : 0u,
     };
+    {
+        static int logged_mode = -1;
+        const int mode_key = (presenter_fsr1 ? 2 : 0) | (encode.sharpen > 0.0f ? 1 : 0);
+        if (mode_key != logged_mode) {
+            logged_mode = mode_key;
+            if (presenter_fsr1) {
+                std::printf("Presenter: AMD FSR 1.0 (EASU + RCAS %.2f) active (%ux%u -> %ux%u)\n",
+                            encode.sharpen, source_size.width, source_size.height, frame->width, frame->height);
+            } else if (encode.sharpen > 0.0f) {
+                std::printf("Presenter: AMD RCAS Sharpening (%.2f) active\n", encode.sharpen);
+            }
+        }
+    }
     // Numbered here, in command order; marked where the commands are recorded.
     const u32 stream = draw_scheduler.CrumbStream();
     const u32 crumb = Breadcrumbs::Enabled()

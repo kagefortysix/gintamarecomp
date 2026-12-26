@@ -67,9 +67,13 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                         : dlss->Problem();
         BbSettings::ConfigureDlssSupport(dlss && dlss->Available(), problem.c_str());
     }
-    // Available unless BB_UPSCALER=none; on/off and the parameters are the menu's settings.
+    // Available unless BB_UPSCALER=none; non-Bloodborne games use presenter-level FSR 1 / RCAS
+    // unless a game-specific BB_UPSCALE_BEFORE_CS shader hash is provided.
     const char* env = bb_env("BB_UPSCALER");
-    enabled = !(env && std::strcmp(env, "none") == 0);
+    const bool is_non_bb = Game::Active() && Game::Active()->name &&
+                           std::strcmp(Game::Active()->name, "Bloodborne") != 0;
+    const bool has_custom_trigger = bb_env("BB_UPSCALE_BEFORE_CS") && bb_env("BB_UPSCALE_BEFORE_CS")[0];
+    enabled = !(env && std::strcmp(env, "none") == 0) && (!is_non_bb || has_custom_trigger);
     if (const char* hash = bb_env("BB_UPSCALE_BEFORE_CS")) {
         trigger_hash = std::strtoull(hash, nullptr, 16);
     }

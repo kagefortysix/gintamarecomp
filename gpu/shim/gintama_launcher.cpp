@@ -6,6 +6,8 @@
 #include "gintama_launcher.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <vulkan/vulkan.h>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
@@ -214,10 +216,152 @@ constexpr const char* kAnisoLabels[] = {"Off (1x)", "2x", "4x", "8x", "16x"};
 constexpr int kAnisoCount = 5;
 
 constexpr const char* kLowLatencyValues[] = {"off", "on", "boost"};
-constexpr const char* kLowLatencyLabels[] = {"Off", "On (Anti-Lag / Reflex)", "Boost"};
 
-constexpr const char* kUpscalerValues[] = {"none", "fsr3", "fsr4"};
-constexpr const char* kUpscalerLabels[] = {"Native (None)", "FSR 3.1", "FSR 4"};
+constexpr const char* kUpscalerValues[] = {"off", "fsr1", "fsr3", "fsr4", "fsr_amd", "dlss"};
+constexpr const char* kUpscalerLabels[] = {
+    "Off (Native)",
+    "AMD FSR 1.0 (Spatial EASU + RCAS)",
+    "AMD FSR 3.1 (Temporal)",
+    "AMD FSR 4 (INT8)",
+    "AMD FSR 4 (AMD Driver DLL)",
+    "NVIDIA DLSS (RTX)",
+};
+constexpr int kUpscalerCount = 6;
+
+constexpr const char* kPresetLabels[] = {
+    "Native AA (100%)",
+    "Quality (67%)",
+    "Balanced (59%)",
+    "Performance (50%)",
+    "Ultra Performance (33%)",
+};
+constexpr int kPresetCount = 5;
+
+constexpr const char* kFrameGenValues[] = {"off", "fsr3", "fsr_amd", "dlss"};
+constexpr const char* kFrameGenLabels[] = {
+    "Off",
+    "AMD FSR 3.1 Frame Gen (2x)",
+    "AMD FSR 4 Frame Gen (AMD DLL)",
+    "NVIDIA DLSS Frame Gen (RTX 40/50)",
+};
+constexpr int kFrameGenCount = 4;
+
+constexpr const char* kTexQualValues[] = {"auto", "full", "half", "quarter"};
+constexpr const char* kTexQualLabels[] = {"Auto", "Full (Original)", "Half (Low VRAM)", "Quarter"};
+constexpr int kTexQualCount = 4;
+
+enum GpuVendor { GPU_UNKNOWN = 0, GPU_AMD, GPU_NVIDIA, GPU_INTEL };
+
+struct GpuProbeInfo {
+    bool valid = false;
+    GpuVendor vendor = GPU_UNKNOWN;
+    std::string name;
+    int vram_gib = 0;
+    bool has_anti_lag = false;
+    bool has_reflex = false;
+    bool has_dlss_dll = false;
+    bool has_amd_fsr_dll = false;
+};
+
+GpuProbeInfo ProbeVulkanGpu() {
+    GpuProbeInfo info{};
+    info.has_dlss_dll = fs::is_regular_file("nvngx_dlss.dll") || fs::is_regular_file("out/win-build/nvngx_dlss.dll");
+    info.has_amd_fsr_dll = fs::is_regular_file("amd_fidelityfx_loader_vk.dll") ||
+                           fs::is_regular_file("out/win-build/amd_fidelityfx_loader_vk.dll");
+
+    if (!SDL_Vulkan_LoadLibrary(nullptr)) return info;
+    auto vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    if (!vkGetInstanceProcAddr) {
+        SDL_Vulkan_UnloadLibrary();
+        return info;
+    }
+    auto vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vkGetInstanceProcAddr(nullptr, "vkCreateInstance"));
+    if (!vkCreateInstance) {
+        SDL_Vulkan_UnloadLibrary();
+        return info;
+    }
+
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "GintamaLauncher";
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app;
+
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS || !inst) {
+        SDL_Vulkan_UnloadLibrary();
+        return info;
+    }
+
+    auto vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(inst, "vkDestroyInstance"));
+    auto vkEnumeratePhysicalDevices =
+        reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(vkGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices"));
+    auto vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties"));
+    auto vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties"));
+    auto vkEnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        vkGetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties"));
+
+    if (vkEnumeratePhysicalDevices && vkGetPhysicalDeviceProperties) {
+        uint32_t count = 0;
+        if (vkEnumeratePhysicalDevices(inst, &count, nullptr) == VK_SUCCESS && count > 0) {
+            std::vector<VkPhysicalDevice> devs(count);
+            if (vkEnumeratePhysicalDevices(inst, &count, devs.data()) == VK_SUCCESS) {
+                VkPhysicalDevice best = devs[0];
+                VkPhysicalDeviceProperties best_props{};
+                vkGetPhysicalDeviceProperties(best, &best_props);
+                for (VkPhysicalDevice d : devs) {
+                    VkPhysicalDeviceProperties p{};
+                    vkGetPhysicalDeviceProperties(d, &p);
+                    if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                        best_props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                        best = d;
+                        best_props = p;
+                    }
+                }
+                info.valid = true;
+                info.name = best_props.deviceName;
+                if (best_props.vendorID == 0x1002) info.vendor = GPU_AMD;
+                else if (best_props.vendorID == 0x10DE) info.vendor = GPU_NVIDIA;
+                else if (best_props.vendorID == 0x8086) info.vendor = GPU_INTEL;
+
+                if (vkGetPhysicalDeviceMemoryProperties) {
+                    VkPhysicalDeviceMemoryProperties mp{};
+                    vkGetPhysicalDeviceMemoryProperties(best, &mp);
+                    uint64_t best_heap = 0;
+                    for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+                        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                            best_heap = std::max(best_heap, static_cast<uint64_t>(mp.memoryHeaps[i].size));
+                        }
+                    }
+                    info.vram_gib = int((best_heap + (512ULL << 20)) >> 30);
+                }
+
+                if (vkEnumerateDeviceExtensionProperties) {
+                    uint32_t ext_count = 0;
+                    if (vkEnumerateDeviceExtensionProperties(best, nullptr, &ext_count, nullptr) == VK_SUCCESS &&
+                        ext_count > 0) {
+                        std::vector<VkExtensionProperties> exts(ext_count);
+                        if (vkEnumerateDeviceExtensionProperties(best, nullptr, &ext_count, exts.data()) ==
+                            VK_SUCCESS) {
+                            for (const auto& e : exts) {
+                                if (std::strcmp(e.extensionName, "VK_AMD_anti_lag") == 0) info.has_anti_lag = true;
+                                if (std::strcmp(e.extensionName, "VK_NV_low_latency2") == 0) info.has_reflex = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (vkDestroyInstance) vkDestroyInstance(inst, nullptr);
+    SDL_Vulkan_UnloadLibrary();
+    return info;
+}
 
 struct SfoInfo {
     bool valid = false;
@@ -276,8 +420,13 @@ struct LauncherState {
     int res_idx = 0;
     int fps_idx = 2;
     int aniso_idx = 4;
+    int tex_qual_idx = 0;
     int low_latency_idx = 1;
     int upscaler_idx = 0;
+    int preset_idx = 1;
+    bool sharpen_enabled = true;
+    float sharpness = 0.35f;
+    int frame_gen_idx = 0;
     bool fast_memory = true;
     bool show_fps = false;
 
@@ -302,8 +451,13 @@ struct LauncherState {
         res_idx = 0;
         fps_idx = 2;
         aniso_idx = 4;
+        tex_qual_idx = 0;
         low_latency_idx = 1;
         upscaler_idx = 0;
+        preset_idx = 1;
+        sharpen_enabled = true;
+        sharpness = 0.35f;
+        frame_gen_idx = 0;
         fast_memory = true;
         show_fps = false;
         audio_enabled = true;
@@ -349,10 +503,21 @@ struct LauncherState {
             } else if (k == "launcher.aniso") {
                 int an = std::atoi(v.c_str());
                 for (int i = 0; i < kAnisoCount; ++i) if (kAnisoValues[i] == an) aniso_idx = i;
+            } else if (k == "texture_quality") {
+                for (int i = 0; i < kTexQualCount; ++i) if (v == kTexQualValues[i]) tex_qual_idx = i;
             } else if (k == "low_latency") {
                 for (int i = 0; i < 3; ++i) if (v == kLowLatencyValues[i]) low_latency_idx = i;
             } else if (k == "upscaler") {
-                for (int i = 0; i < 3; ++i) if (v == kUpscalerValues[i]) upscaler_idx = i;
+                if (v == "none") upscaler_idx = 0;
+                for (int i = 0; i < kUpscalerCount; ++i) if (v == kUpscalerValues[i]) upscaler_idx = i;
+            } else if (k == "preset") {
+                preset_idx = std::clamp(std::atoi(v.c_str()), 0, kPresetCount - 1);
+            } else if (k == "sharpen") {
+                sharpen_enabled = std::atoi(v.c_str()) != 0;
+            } else if (k == "sharpness") {
+                sharpness = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+            } else if (k == "frame_generation") {
+                for (int i = 0; i < kFrameGenCount; ++i) if (v == kFrameGenValues[i]) frame_gen_idx = i;
             } else if (k == "launcher.fast_memory") fast_memory = std::atoi(v.c_str()) != 0;
             else if (k == "show_fps") show_fps = std::atoi(v.c_str()) != 0;
             else if (k == "launcher.audio") audio_enabled = std::atoi(v.c_str()) != 0;
@@ -402,6 +567,11 @@ struct LauncherState {
         f << "launcher.save_log=" << (save_log ? 1 : 0) << "\n";
         f << "launcher.skip_cpu_check=" << (skip_cpu_check ? 1 : 0) << "\n";
         f << "upscaler=" << kUpscalerValues[upscaler_idx] << "\n";
+        f << "preset=" << preset_idx << "\n";
+        f << "sharpen=" << (sharpen_enabled ? 1 : 0) << "\n";
+        f << "sharpness=" << sharpness << "\n";
+        f << "frame_generation=" << kFrameGenValues[frame_gen_idx] << "\n";
+        f << "texture_quality=" << kTexQualValues[tex_qual_idx] << "\n";
         f << "low_latency=" << kLowLatencyValues[low_latency_idx] << "\n";
         f << "show_fps=" << (show_fps ? 1 : 0) << "\n";
         f << "mouse_look=" << (mouse_look ? 1 : 0) << "\n";
@@ -425,8 +595,17 @@ struct LauncherState {
         SetEnvVar("BB_FULLSCREEN", fullscreen ? "1" : "0");
         SetEnvVar("BB_FPS_LIMIT", std::to_string(kFpsValues[fps_idx]));
         SetEnvVar("BB_ANISO", std::to_string(kAnisoValues[aniso_idx]));
+        SetEnvVar("BB_TEXTURE_QUALITY", kTexQualValues[tex_qual_idx]);
         SetEnvVar("BB_LOW_LATENCY", kLowLatencyValues[low_latency_idx]);
         SetEnvVar("BB_UPSCALER", kUpscalerValues[upscaler_idx]);
+        SetEnvVar("BB_UPSCALE_PRESET", std::to_string(preset_idx));
+        SetEnvVar("BB_SHARPEN", sharpen_enabled ? "1" : "0");
+        {
+            char sbuf[32];
+            std::snprintf(sbuf, sizeof(sbuf), "%.2f", sharpness);
+            SetEnvVar("BB_FSR_SHARPNESS", sbuf);
+        }
+        SetEnvVar("BB_FRAME_GEN", kFrameGenValues[frame_gen_idx]);
         SetEnvVar("BB_LAYER_MEMORY", fast_memory ? "0" : "1");
         SetEnvVar("BB_PAD_DEADZONE", std::to_string(pad_deadzone));
         if (!audio_enabled) SetEnvVar("BB_AUDIO", "none");
@@ -719,7 +898,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     }
     if (st.display_idx >= int(display_labels.size())) st.display_idx = 0;
 
-    SDL_Window* window = SDL_CreateWindow("Gintama Rumble", 980, 620,
+    SDL_Window* window = SDL_CreateWindow("Gintama Rumble", 1000, 660,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         SDL_Quit();
@@ -798,6 +977,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     };
 
     SfoInfo sfo = InspectGameDir(st.game_dir);
+    GpuProbeInfo gpu = ProbeVulkanGpu();
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
@@ -1091,11 +1271,50 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
                 {
                     SectionHeading(font_sub, "Display & Graphics",
-                                   "Vulkan presentation, monitor target, and frame pacing.");
+                                   "Vulkan presentation, AMD / NVIDIA upscaling, sharpening, and latency.");
+
+                    // Detected GPU capability strip (vendor-colored left accent)
+                    if (gpu.valid) {
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        const float bw = ImGui::GetContentRegionAvail().x;
+                        const float bh = 36.0f;
+                        ImVec2 bp0 = ImGui::GetCursorScreenPos();
+                        ImVec2 bp1(bp0.x + bw, bp0.y + bh);
+                        ImU32 accent = (gpu.vendor == GPU_AMD)      ? IM_COL32(226, 52, 48, 255)
+                                     : (gpu.vendor == GPU_NVIDIA)   ? IM_COL32(118, 185, 0, 255)
+                                     : (gpu.vendor == GPU_INTEL)    ? IM_COL32(36, 136, 224, 255)
+                                                                    : IM_COL32(170, 170, 178, 255);
+                        const char* vtag = (gpu.vendor == GPU_AMD)    ? "AMD"
+                                         : (gpu.vendor == GPU_NVIDIA) ? "NVIDIA"
+                                         : (gpu.vendor == GPU_INTEL)  ? "INTEL"
+                                                                      : "GPU";
+                        dl->AddRectFilled(bp0, bp1, IM_COL32(18, 20, 25, 225), 5.0f);
+                        dl->AddRect(bp0, bp1, IM_COL32(255, 255, 255, 28), 5.0f);
+                        dl->AddRectFilled(ImVec2(bp0.x, bp0.y + 4.0f), ImVec2(bp0.x + 3.5f, bp1.y - 4.0f), accent, 2.0f);
+
+                        std::string caps = "FSR 1.0";
+                        if (gpu.has_anti_lag) caps += " · Anti-Lag 2";
+                        if (gpu.has_reflex) caps += " · Reflex";
+                        if (gpu.vendor == GPU_NVIDIA) caps += gpu.has_dlss_dll ? " · DLSS" : " · DLSS (no DLL)";
+                        if (gpu.has_amd_fsr_dll) caps += " · FSR 4 DLL";
+
+                        char gpu_line[256];
+                        if (gpu.vram_gib > 0) {
+                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s (%d GB)   ·   %s", vtag,
+                                          gpu.name.c_str(), gpu.vram_gib, caps.c_str());
+                        } else {
+                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s   ·   %s", vtag, gpu.name.c_str(),
+                                          caps.c_str());
+                        }
+                        ImVec2 ts = ImGui::CalcTextSize(gpu_line);
+                        dl->AddText(ImVec2(bp0.x + 14.0f, bp0.y + (bh - ts.y) * 0.5f),
+                                    IM_COL32(236, 236, 234, 245), gpu_line);
+                        ImGui::Dummy(ImVec2(bw, bh + 6.0f));
+                    }
 
                     if (ImGui::BeginTable("##GfxForm", 2, ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
-                        ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                        ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.58f);
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0); FormRowLabel("Target Monitor");
@@ -1137,18 +1356,86 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         ImGui::Combo("##Aniso", &st.aniso_idx, kAnisoLabels, kAnisoCount);
 
                         ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0); FormRowLabel("Low Latency");
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Texture Quality");
                         ImGui::TableSetColumnIndex(1);
                         ImGui::SetNextItemWidth(-1.0f);
-                        ImGui::Combo("##LL", &st.low_latency_idx, kLowLatencyLabels, 3);
-
-                        ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0); FormRowLabel("Upscaler");
-                        ImGui::TableSetColumnIndex(1);
-                        ImGui::SetNextItemWidth(-1.0f);
-                        ImGui::Combo("##Up", &st.upscaler_idx, kUpscalerLabels, 3);
+                        ImGui::Combo("##TexQual", &st.tex_qual_idx, kTexQualLabels, kTexQualCount);
 
                         ImGui::EndTable();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.88f, 0.87f, 0.84f, 0.95f), "AMD / NVIDIA Technologies");
+                    ImGui::Spacing();
+
+                    if (ImGui::BeginTable("##VendorForm", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                        ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.58f);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Upscaler (FSR / DLSS)");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##Up", &st.upscaler_idx, kUpscalerLabels, kUpscalerCount);
+
+                        if (st.upscaler_idx >= 2) {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); FormRowLabel("Upscale Quality");
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::SetNextItemWidth(-1.0f);
+                            ImGui::Combo("##Preset", &st.preset_idx, kPresetLabels, kPresetCount);
+                        }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("RCAS Sharpening");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Checkbox("##SharpenOn", &st.sharpen_enabled);
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(!st.sharpen_enabled && st.upscaler_idx != 1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::SliderFloat("##SharpVal", &st.sharpness, 0.0f, 1.0f, "%.2f");
+                        ImGui::EndDisabled();
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Frame Generation");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##FG", &st.frame_gen_idx, kFrameGenLabels, kFrameGenCount);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        FormRowLabel(gpu.vendor == GPU_AMD      ? "AMD Anti-Lag 2"
+                                     : gpu.vendor == GPU_NVIDIA ? "NVIDIA Reflex"
+                                                                : "Low Latency");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        const char* ll_amd[] = {"Off", "On (AMD Anti-Lag 2)", "On + Boost"};
+                        const char* ll_nv[] = {"Off", "On (NVIDIA Reflex)", "On + Boost (Reflex Boost)"};
+                        const char* ll_gen[] = {"Off", "On (Anti-Lag 2 / Reflex)", "Boost"};
+                        const char** ll_labels = (gpu.vendor == GPU_AMD)    ? ll_amd
+                                               : (gpu.vendor == GPU_NVIDIA) ? ll_nv
+                                                                            : ll_gen;
+                        ImGui::Combo("##LL", &st.low_latency_idx, ll_labels, 3);
+
+                        ImGui::EndTable();
+                    }
+
+                    if (st.upscaler_idx == 1) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.86f, 0.64f, 0.95f));
+                        ImGui::TextWrapped("Active in Gintama Rumble: AMD FSR 1.0 (EASU + RCAS) runs natively on all GPUs.");
+                        ImGui::PopStyleColor();
+                    } else if (st.upscaler_idx == 5 && gpu.vendor != GPU_NVIDIA) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.76f, 0.35f, 0.95f));
+                        ImGui::TextWrapped("NVIDIA DLSS requires an NVIDIA RTX GPU + nvngx_dlss.dll next to gintama.exe.");
+                        ImGui::PopStyleColor();
+                    } else if (st.upscaler_idx >= 2 || st.frame_gen_idx > 0) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.74f, 0.78f, 0.95f));
+                        ImGui::TextWrapped("Temporal FSR 3.1/4, DLSS & Frame Gen activate once a shader trigger "
+                                           "(BB_UPSCALE_BEFORE_CS) is configured. Use FSR 1.0 or RCAS for immediate "
+                                           "upscaling & sharpening in Gintama Rumble.");
+                        ImGui::PopStyleColor();
                     }
 
                     ImGui::Spacing();

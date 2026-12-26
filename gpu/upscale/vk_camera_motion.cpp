@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "bbport_toggles.h"
+#include "game_profile.h"
 #include <fmt/format.h>
 #include <string>
 
@@ -82,8 +83,11 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     debug_overlay = bb_env_on("BB_DEBUG_MOTION");
     const char* upscaler = bb_env("BB_UPSCALER");
     // The upscaler can be switched on from the menu at any time: the camera is always tracked
-    // unless BB_UPSCALER=none.
-    for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0);
+    // unless BB_UPSCALER=none (or a non-Bloodborne game without BB_UPSCALE_BEFORE_CS).
+    const bool is_non_bb = Game::Active() && Game::Active()->name &&
+                           std::strcmp(Game::Active()->name, "Bloodborne") != 0;
+    const bool has_custom_trigger = bb_env("BB_UPSCALE_BEFORE_CS") && bb_env("BB_UPSCALE_BEFORE_CS")[0];
+    for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0) && (!is_non_bb || has_custom_trigger);
     const auto device = instance.GetDevice();
     if (for_upscaler) {
         const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {{
