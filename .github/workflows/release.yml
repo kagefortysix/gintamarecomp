@@ -37,6 +37,7 @@ jobs:
           submodules: recursive
 
       - name: Setup MSYS2 (CLANG64)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -82,7 +83,7 @@ jobs:
 
       - name: Package portable Windows ZIP
         run: |
-          $MsysBin = Join-Path $env:MSYS2_LOCATION "clang64\bin"
+          $MsysBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "clang64\bin"
           powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 `
             -Version "${{ inputs.version }}" `
             -MsysBin $MsysBin
@@ -107,7 +108,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake ninja-build pkg-config git \
+            build-essential gcc-14 g++-14 cmake ninja-build pkg-config git \
             glslang-tools libvulkan-dev libvulkan-memory-allocator-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
@@ -129,7 +130,7 @@ jobs:
 
       - name: Build gintama (Linux x64)
         run: |
-          CC=clang CXX=clang++ BB_LTO=OFF bash build.sh
+          CC=gcc-14 CXX=g++-14 BB_LTO=OFF bash build.sh
 
       - name: Package portable Linux tar.gz
         run: |
