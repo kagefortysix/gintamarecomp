@@ -61,7 +61,7 @@ cd gintamarecomp
 
 ### Windows x64 (MSYS2 CLANG64)
 
-Prerequisites in **MSYS2 CLANG64**: `clang`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan-loader`, `vulkan-headers`, `vulkan-memory-allocator`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `tsl-robin-map`, `xxhash`, `openssl`, `python`.
+Prerequisites in **MSYS2 CLANG64**: `clang`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan-loader`, `vulkan-headers`, `vulkan-memory-allocator`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `robin-map`, `xxhash`, `openssl`, `python`.
 
 ```powershell
 $env:PATH = "C:\msys64\clang64\bin;C:\msys64\usr\bin;" + $env:PATH
@@ -93,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v
 
 ### Linux x64
 
-Prerequisites: `clang`/`gcc`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `tsl-robin-map`, `xxhash`, `libvulkan-memory-allocator-dev`, `x11`, `python3` (or `nix-shell shell.nix`).
+Prerequisites: `clang`/`gcc`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `robin-map-dev`, `xxhash`, `libvulkan-memory-allocator-dev`, `x11`, `python3` (or `nix-shell shell.nix`).
 
 ```bash
 bash build.sh
