@@ -39,7 +39,7 @@ constexpr std::uint32_t GameIconSize = 32;
 /// cross of "Examine" at a lamp) holds one: the 32x32 cell at (x, y) shows icon `icon` (IconOf's
 /// numbering) as the icon's own texture does.
 struct AtlasCell {
-    std::uint32_t x, y, icon;
+    std::uint32_t x, y, w, h, icon;
 };
 /// The atlas a texture of the game is: its index + 1, 0 when none. Known by its bytes (hashed
 /// from the game's file); only textures of an atlas's size are hashed.

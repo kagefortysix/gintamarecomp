@@ -30,10 +30,39 @@ static void prompt_note(SDL_Gamepad *g, int pad_active, int keyboard_active) {
     }
 }
 static int stick_moved(uint8_t v) { return v<128-48 || v>128+48; }
+static void prompt_ensure_init(void) {
+    if (__atomic_load_n(&prompt_device,__ATOMIC_RELAXED)>=0) return;
+    pthread_mutex_lock(&lock);
+    if (!bindings_ready) { load_bindings(); bindings_ready=1; }
+    if (prompt_device<0 && prompt_forced>=0) {
+        prompt_device=prompt_forced;
+        if (prompt_forced==1) prompt_pad_type=SDL_GAMEPAD_TYPE_XBOXONE;
+        __atomic_add_fetch(&prompt_generation,1,__ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&lock);
+}
 int runtime_pad_prompt_device(void) {
+    prompt_ensure_init();
     return __atomic_load_n(&prompt_device,__ATOMIC_RELAXED);
 }
+int runtime_pad_get_prompt_mode(void) {
+    prompt_ensure_init();
+    return __atomic_load_n(&prompt_forced,__ATOMIC_RELAXED);
+}
+void runtime_pad_set_prompt_mode(int mode) {
+    if (mode<-1 || mode>2) mode=-1;
+    pthread_mutex_lock(&lock);
+    if (!bindings_ready) { load_bindings(); bindings_ready=1; }
+    prompt_forced=mode;
+    if (mode>=0) {
+        prompt_device=mode;
+        if (mode==1) prompt_pad_type=SDL_GAMEPAD_TYPE_XBOXONE;
+    }
+    __atomic_add_fetch(&prompt_generation,1,__ATOMIC_RELAXED);
+    pthread_mutex_unlock(&lock);
+}
 unsigned runtime_pad_prompt_generation(void) {
+    prompt_ensure_init();
     return __atomic_load_n(&prompt_generation,__ATOMIC_RELAXED);
 }
 /* Mouse look on (bbport.ini mouse_look): the right stick's prompt is the mouse. */

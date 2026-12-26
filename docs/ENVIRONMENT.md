@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (85)
+## Settings (90)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -19,6 +19,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_BBSC` | =1: seamless co-op (BBSC), the launcher's co-op switch |
 | `BB_BBSC_LOCAL_SERVER` | =1 / auto (default) / 0: the BBSC game server on this PC (scripts/bbsc_gameserver) |
 | `BB_BUTTON_PROMPTS` | =0: the game's PlayStation button icons always |
+| `BB_BUTTON_PROMPTS_STYLE` | =auto / playstation / xbox / keyboard: force button prompt icon style |
 | `BB_COMMUNITY_SERVER` | URL of the online pool server (default: the community server) |
 | `BB_CONFIG` | =path: the controls file (default bbport.ini) |
 | `BB_CONTENT_SKU` | =full / ...: the content profile run.py prepares |
@@ -41,6 +42,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_FSR411_DIR` | the FSR 4.1.1 assets folder (default fsr4_411) |
 | `BB_FSR411_VARIANT` | =int8 / fp8 / fp8emu / navi2 / lite: FSR 4.1.1 model variant (default: the menu's model) |
 | `BB_FSR4_DIR` | the FSR 4 v07 assets folder (default fsr4_shaders) |
+| `BB_FSR4_MODEL` | =auto / fp8 / int8 / rdna2 / lite: FSR 4 model over bbport.ini |
 | `BB_FSR_SHARPNESS` | =0..1: RCAS sharpening (the menu's) |
 | `BB_FULLSCREEN` | =0 / 1 / exclusive: window mode |
 | `BB_GAMEPAD` | =SDL GUID or part of the name: the controller to use (the launcher's) |
@@ -67,6 +69,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_MOUSE_AUTO_ROTATE` | =1: the game's camera auto rotation also with the mouse |
 | `BB_MOUSE_DEADZONE` | =N (default 16 of 127): mouse look dead zone |
 | `BB_NATIVE_MOUSE` | =0: mouse look through the right stick instead of the camera hook |
+| `BB_NEO_MODE` | =1: report PS4 Pro (Neo) mode from sceKernelIsNeoMode |
 | `BB_NET_BACKEND` | =thd: The Hunter's Dream online pool (the launcher's online pool) |
 | `BB_OBJECT_MOTION` | =0 / 1: motion vectors of moving objects (the menu's) |
 | `BB_ONLINE` | =1: online play (the launcher's) |
@@ -74,6 +77,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_PAD_DEADZONE` | =N (default 5): stick inner dead zone |
 | `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick outer limit |
 | `BB_PAD_MOTION` | =0 / 1: motion sensor emulation (over bbport.ini pad_motion) |
+| `BB_PAD_SPEAKER_GAIN` | =0..2 (default 0.55): DualShock 4 pad speaker port gain |
 | `BB_PATCHES` | =name,...: extra patches by name (patches.py) |
 | `BB_PROCESS_PRIORITY` | =normal / above / high: process priority on Windows (default above) |
 | `BB_REACTIVE` | =1: FSR reactive mask (the menu's) |
@@ -88,6 +92,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_SHADNET_SERVER` | the shadNet server |
 | `BB_SHADNET_TOKEN` | the shadNet account token (the launcher's) |
 | `BB_SHADNET_WEBAPI` | the shadNet web API server |
+| `BB_SHARPEN` | =0 / 1: RCAS sharpening over bbport.ini |
 | `BB_SKIP_CPU_CHECK` | =1: skip the check of the CPU's bsr/bsf behaviour before the game starts |
 | `BB_SKIP_GAME_CHECK` | =1: start with game files that did not pass the check |
 | `BB_TEXTURE_QUALITY` | texture quality over bbport.ini's texture_quality |

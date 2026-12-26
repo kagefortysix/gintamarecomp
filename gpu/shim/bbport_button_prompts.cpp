@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -100,8 +102,15 @@ constexpr AtlasDef Atlases[] = {
 constexpr std::size_t AtlasCount = std::size(Atlases);
 
 std::array<u64, IconCount> icon_hashes{}; // 0: not in the game's file
+std::array<bool, IconCount> icon_used{};  // true: standalone icon or referenced by any atlas
 std::array<u64, AtlasCount> atlas_hashes{}; // 0: not in the game's file
 std::array<std::vector<AtlasCell>, AtlasCount> atlas_cells{};
+struct DynamicAtlas {
+    u32 width = 0, height = 0, bytes = 0;
+    u64 hash = 0;
+    std::vector<AtlasCell> cells;
+};
+std::vector<DynamicAtlas> dynamic_atlases;
 std::array<std::array<u8, GameIconBytes>, IconCount> icon_bytes{}; // for BB_PROMPT_TRACE
 std::once_flag loader_started;
 std::thread loader;
@@ -115,12 +124,173 @@ u32 Le32(const u8* p) {
     return u32(p[0]) | u32(p[1]) << 8 | u32(p[2]) << 16 | u32(p[3]) << 24;
 }
 
+/// Gintama Rumble (CUSA08278 JP / CUSA08279 Asia/KR): button prompt glyphs live inside the
+/// Tamsoft font atlases (/app0/system/fontnew/<lang>/fontImage_ps4_00.gnf & _01.gnf, indexed by
+/// fontBinary_ps4_00.bin & _01.bin). Parsing the font binaries dynamically finds the exact page
+/// and pixel rect of all 21 button symbols for any region or language without hardcoded offsets.
+void LoadGintamaFontAtlases() {
+    namespace fs = std::filesystem;
+    char font_root_buf[1024];
+    if (runtime_file_host_path("/app0/system/fontnew", font_root_buf, sizeof(font_root_buf)) != 0) {
+        return;
+    }
+    const fs::path font_root{font_root_buf};
+    std::error_code ec;
+    if (!fs::is_directory(font_root, ec)) {
+        return;
+    }
+
+    struct CodeMap {
+        u32 utf8_code;
+        const char* icon_name;
+    };
+    static constexpr CodeMap kGintamaGlyphs[] = {
+        {0xe289a6u, "KG_LS"},     // ≦ Left Stick
+        {0xe289a7u, "KG_RS"},     // ≧ Right Stick
+        {0xe291a0u, "KG_OK"},     // ① Circle
+        {0xe291a1u, "KG_Cancel"}, // ② Cross
+        {0xe291a2u, "KG_R_L"},    // ③ Square
+        {0xe291a3u, "KG_R_U"},    // ④ Triangle
+        {0xe291a4u, "KG_L1"},     // ⑤ L1
+        {0xe291a5u, "KG_R1"},     // ⑥ R1
+        {0xe291a6u, "KG_L2"},     // ⑦ L2
+        {0xe291a7u, "KG_R2"},     // ⑧ R2
+        {0xe291a8u, "KG_L3"},     // ⑨ L3
+        {0xe291a9u, "KG_R3"},     // ⑩ R3
+        {0xe291aau, "KG_Start"},  // ⑪ OPTIONS
+        {0xe291abu, "KG_TP_L"},   // ⑫ TOUCHPAD
+        {0xe291acu, "KG_L_UDLR"}, // ⑬ D-Pad 4-way
+        {0xe291adu, "KG_L_R"},    // ⑭ D-Pad Right
+        {0xe291aeu, "KG_L_L"},    // ⑮ D-Pad Left
+        {0xe291afu, "KG_L_U"},    // ⑯ D-Pad Up
+        {0xe291b0u, "KG_L_D"},    // ⑰ D-Pad Down
+        {0xe291b1u, "KG_L_LR"},   // ⑱ D-Pad Left/Right
+        {0xe291b2u, "KG_L_UD"},   // ⑲ D-Pad Up/Down
+    };
+
+    auto ReadAll = [](const fs::path& p, std::vector<u8>& out) -> bool {
+        out.clear();
+        FILE* f = std::fopen(p.string().c_str(), "rb");
+        if (!f) return false;
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > (128L << 20)) {
+            std::fclose(f);
+            return false;
+        }
+        out.resize(std::size_t(sz));
+        bool ok = std::fread(out.data(), 1, out.size(), f) == out.size();
+        std::fclose(f);
+        return ok;
+    };
+
+    u32 total_pages = 0;
+    u32 total_cells = 0;
+    for (const auto& entry : fs::directory_iterator(font_root, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        for (const char* suffix : {"00", "01"}) {
+            const fs::path bin_path = entry.path() / (std::string("fontBinary_ps4_") + suffix + ".bin");
+            const fs::path gnf_path = entry.path() / (std::string("fontImage_ps4_") + suffix + ".gnf");
+            if (!fs::is_regular_file(bin_path, ec) || !fs::is_regular_file(gnf_path, ec)) continue;
+
+            std::vector<u8> bin, gnf;
+            if (!ReadAll(bin_path, bin) || !ReadAll(gnf_path, gnf)) continue;
+            if (bin.size() < 16 || gnf.size() < 48 || std::memcmp(gnf.data(), "GNF ", 4) != 0) continue;
+
+            const u32 pages = Le32(bin.data() + 0);
+            const u32 count = Le32(bin.data() + 12);
+            const std::size_t rec_start = 16u + std::size_t(pages) * 16u;
+            if (pages == 0 || count == 0 || rec_start + std::size_t(count) * 56u > bin.size()) continue;
+
+            const u32 gnf_csize = Le32(gnf.data() + 4);
+            const u32 gnf_cnt = gnf[9];
+            const std::size_t data_off = (8u + std::size_t(gnf_csize) + 255u) & ~std::size_t(255u);
+            if (gnf_cnt == 0 || 16u + std::size_t(gnf_cnt) * 32u > gnf.size() || data_off >= gnf.size()) continue;
+
+            // Collect button glyph rects grouped by texture page
+            std::map<u32, std::vector<AtlasCell>> by_page;
+            for (u32 i = 0; i < count; ++i) {
+                const u8* r = bin.data() + rec_start + std::size_t(i) * 56u;
+                const u32 page = Le32(r + 0);
+                const u32 code = Le32(r + 4);
+                if (page >= gnf_cnt) continue;
+                const char* icon_name = nullptr;
+                for (const auto& m : kGintamaGlyphs) {
+                    if (m.utf8_code == code) {
+                        icon_name = m.icon_name;
+                        break;
+                    }
+                }
+                if (!icon_name) continue;
+                u32 icon_idx = 0;
+                for (std::size_t k = 0; k < IconCount; ++k) {
+                    if (std::string_view{Icons[k].name} == icon_name) {
+                        icon_idx = u32(k + 1);
+                        break;
+                    }
+                }
+                if (icon_idx == 0) continue;
+
+                const u8* t = gnf.data() + 16u + std::size_t(page) * 32u;
+                const u32 t2 = Le32(t + 8);
+                const u32 pw = (t2 & 0x3fffu) + 1u;
+                const u32 ph = ((t2 >> 14) & 0x3fffu) + 1u;
+
+                float u0 = 0.0f, u1 = 0.0f, v0 = 0.0f, v1 = 0.0f;
+                std::memcpy(&u0, r + 28, 4);
+                std::memcpy(&u1, r + 32, 4);
+                std::memcpy(&v0, r + 36, 4);
+                std::memcpy(&v1, r + 40, 4);
+                const int x0 = std::clamp(int(std::lround(u0 * float(pw))), 0, int(pw));
+                const int x1 = std::clamp(int(std::lround(u1 * float(pw))), 0, int(pw));
+                const int y0 = std::clamp(int(std::lround(v0 * float(ph))), 0, int(ph));
+                const int y1 = std::clamp(int(std::lround(v1 * float(ph))), 0, int(ph));
+                if (x1 <= x0 || y1 <= y0) continue;
+                by_page[page].push_back({u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), icon_idx});
+                icon_used[icon_idx - 1] = true;
+            }
+
+            for (auto& [page, cells] : by_page) {
+                const u8* t = gnf.data() + 16u + std::size_t(page) * 32u;
+                const u32 t0 = Le32(t + 0);
+                const u32 t2 = Le32(t + 8);
+                const u32 t7 = Le32(t + 28);
+                const u32 pw = (t2 & 0x3fffu) + 1u;
+                const u32 ph = ((t2 >> 14) & 0x3fffu) + 1u;
+                const std::size_t page_off = data_off + std::size_t(t0);
+                const u32 page_bytes = t7 ? t7 : (pw * ph);
+                if (page_bytes == 0 || page_off + page_bytes > gnf.size()) continue;
+                const u64 hash = XXH3_64bits(gnf.data() + page_off, page_bytes);
+                bool duplicate = false;
+                for (const auto& existing : dynamic_atlases) {
+                    if (existing.hash == hash && existing.width == pw && existing.height == ph) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) continue;
+                total_cells += u32(cells.size());
+                dynamic_atlases.push_back({pw, ph, page_bytes, hash, std::move(cells)});
+                ++total_pages;
+            }
+        }
+    }
+    if (total_pages > 0) {
+        std::printf("Button prompts: Gintama Rumble loaded %u font atlas pages (%u button glyphs)\n",
+                    total_pages, total_cells);
+    }
+}
+
 /// The icons' hashes from the game's menu/common.tpf.dcx (DCX: zlib "DFLT"; TPF of the PS4).
 void LoadTable() {
     char path[1024];
     constexpr const char* Guest = "/app0/dvdroot_ps4/menu/common.tpf.dcx";
     if (runtime_file_host_path(Guest, path, sizeof(path)) != 0) {
-        std::printf("Button prompts: %s not found: the game's icons stay\n", Guest);
+        LoadGintamaFontAtlases();
+        if (dynamic_atlases.empty()) {
+            std::printf("Button prompts: %s not found: the game's icons stay\n", Guest);
+        }
         return;
     }
     std::vector<u8> file;
@@ -188,6 +358,7 @@ void LoadTable() {
         for (std::size_t k = 0; k < IconCount; ++k) {
             if (name == Icons[k].name && size == GameIconBytes && u64(offset) + size <= tpf.size()) {
                 icon_hashes[k] = XXH3_64bits(tpf.data() + offset, size);
+                icon_used[k] = true;
                 std::memcpy(icon_bytes[k].data(), tpf.data() + offset, GameIconBytes);
                 ++found;
                 if (const char* trace = bb_env("BB_PROMPT_TRACE"); trace && trace[0] == '1') {
@@ -205,7 +376,7 @@ void LoadTable() {
             for (std::size_t i = 0; i < IconCount; ++i) {
                 if (icon_hashes[i] && std::string_view{Icons[i].name} == Atlases[k].icons[c]) {
                     atlas_cells[k].push_back(
-                        {Atlases[k].cells[c].first, Atlases[k].cells[c].second, u32(i + 1)});
+                        {Atlases[k].cells[c].first, Atlases[k].cells[c].second, GameIconSize, GameIconSize, u32(i + 1)});
                 }
             }
         }
@@ -561,7 +732,8 @@ bool Enabled() {
         return false;
     }
     WaitTable();
-    return std::any_of(icon_hashes.begin(), icon_hashes.end(), [](u64 h) { return h != 0; });
+    return !dynamic_atlases.empty() ||
+           std::any_of(icon_used.begin(), icon_used.end(), [](bool u) { return u; });
 }
 
 const std::uint8_t* IconBytes(std::uint32_t icon) {
@@ -587,30 +759,52 @@ u32 AtlasOf(const void* data, std::size_t size, u32 width, u32 height) {
     if (!Switch()) {
         return 0;
     }
+    WaitTable();
     for (std::size_t k = 0; k < AtlasCount; ++k) {
         if (Atlases[k].width != width || Atlases[k].height != height || size < Atlases[k].bytes) {
             continue;
         }
-        WaitTable();
         if (atlas_hashes[k] && !atlas_cells[k].empty() &&
             XXH3_64bits(data, Atlases[k].bytes) == atlas_hashes[k]) {
             return u32(k + 1);
+        }
+    }
+    for (std::size_t d = 0; d < dynamic_atlases.size(); ++d) {
+        const auto& a = dynamic_atlases[d];
+        if (a.width != width || a.height != height || size < a.bytes) {
+            continue;
+        }
+        if (XXH3_64bits(data, a.bytes) == a.hash) {
+            static std::atomic<u32> matched_mask{0};
+            if (d < 32 && !(matched_mask.fetch_or(1u << d, std::memory_order_relaxed) & (1u << d))) {
+                std::printf("Button prompts: matched font atlas #%zu (%ux%u, %zu glyphs)\n",
+                            d, a.width, a.height, a.cells.size());
+            }
+            return u32(AtlasCount + d + 1);
         }
     }
     return 0;
 }
 
 std::span<const AtlasCell> AtlasCells(u32 atlas) {
-    if (atlas == 0 || atlas > AtlasCount || !table_ready) {
+    if (atlas == 0 || !table_ready) {
         return {};
     }
-    return atlas_cells[atlas - 1];
+    if (atlas <= AtlasCount) {
+        return atlas_cells[atlas - 1];
+    }
+    const std::size_t d = std::size_t(atlas - 1) - AtlasCount;
+    if (d < dynamic_atlases.size()) {
+        return dynamic_atlases[d].cells;
+    }
+    return {};
 }
 
 bool Update(u32 generation, Set& out) {
     if (!Switch()) {
         return false;
     }
+    WaitTable();
     const u32 now = runtime_pad_prompt_generation();
     if (now == generation) {
         return false;
@@ -621,7 +815,7 @@ bool Update(u32 generation, Set& out) {
     out.pixels.assign(IconCount * IconSize * IconSize, 0);
     for (std::size_t i = 0; i < IconCount; ++i) {
         Canvas canvas;
-        if (icon_hashes[i] != 0 && Draw(Icons[i], canvas)) {
+        if (icon_used[i] && Draw(Icons[i], canvas)) {
             out.drawn[i] = true;
             canvas.Store(out.pixels.data() + i * IconSize * IconSize);
         }

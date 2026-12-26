@@ -54,4 +54,8 @@ std::vector<int> Unlock(const std::vector<Trophy>& trophies, std::set<int>& unlo
 /// The hex key ("21F4...", 32 digits) as 16 bytes; nullopt when it is not one.
 std::optional<std::vector<std::uint8_t>> ParseKey(std::string_view hex);
 
+/// Built-in public English trophy metadata fallback for Gintama Rumble (CUSA08278 / CUSA08279)
+/// when no decrypted TROP*.XML is present on disk. Returns empty for other titles.
+std::vector<Trophy> FallbackTrophiesFor(std::string_view np_comm_id, std::string_view title_id = {});
+
 } // namespace BbTrophy

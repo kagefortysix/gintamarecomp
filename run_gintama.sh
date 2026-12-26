@@ -11,9 +11,21 @@ for arg in "$@"; do
     esac
 done
 
-OUT_DIR="$ROOT/out/gintama-run"
-USER_DIR="$ROOT/out/gintama-user"
-EXE="$ROOT/out/gintama"
+if [[ -x "$ROOT/gintama" ]]; then
+    # Portable release archive layout
+    EXE="$ROOT/gintama"
+    OUT_DIR="$ROOT/runtime"
+    USER_DIR="$ROOT/user"
+    if [[ -d "$ROOT/gpu" ]]; then
+        export LD_LIBRARY_PATH="$ROOT/gpu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+else
+    # Development repository layout
+    EXE="$ROOT/out/gintama"
+    OUT_DIR="$ROOT/out/gintama-run"
+    USER_DIR="$ROOT/out/gintama-user"
+fi
+
 mkdir -p "$OUT_DIR" "$USER_DIR"
 
 if [[ ! -x "$EXE" ]]; then
@@ -25,6 +37,9 @@ export BB_GPU_USER_DIR="$USER_DIR"
 export BB_LAYER_MEMORY="${BB_LAYER_MEMORY:-0}"
 
 if [[ "$PLAY" -eq 1 ]]; then
+    if [[ -z "$GAME_DIR" && -f "$ROOT/game/eboot.bin" ]]; then
+        GAME_DIR="$ROOT/game"
+    fi
     if [[ -z "$GAME_DIR" || ! -f "$GAME_DIR/eboot.bin" ]]; then
         echo "Usage: $0 --play /path/to/gintama_dump" >&2
         exit 1

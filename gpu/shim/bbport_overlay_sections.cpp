@@ -512,6 +512,11 @@ void ReactiveMaskSection(BbSettings::Values& s, bool taa) {
     ImGui::EndDisabled(); // upscaler off
 }
 
+extern "C" {
+int runtime_pad_get_prompt_mode(void);
+void runtime_pad_set_prompt_mode(int mode);
+}
+
 /// The menu's "Output" section: aspect ratio, output resolution, display.
 void OutputSection(BbSettings::Values& s) {
     ImGui::SeparatorText(BbSettings::MenuText("Output", "Вывод"));
@@ -640,6 +645,19 @@ void OutputSection(BbSettings::Values& s) {
             ProblemText(BbSettings::MenuText(
                 "Low latency: the driver has no VK_NV_low_latency2 (NVIDIA 550 or newer)",
                 "Низкая задержка: в драйвере нет VK_NV_low_latency2 (NVIDIA 550 или новее)"));
+        }
+    }
+    {
+        static const char* const prompt_modes[] = {
+            "Auto (Active Device)",
+            "PlayStation (PS4)",
+            "Xbox (A / B / X / Y)",
+            "Keyboard & Mouse",
+        };
+        const int raw = runtime_pad_get_prompt_mode(); // -1..2
+        int cur = (raw >= -1 && raw <= 2) ? (raw + 1) : 0;
+        if (ImGui::Combo("Button prompts", &cur, prompt_modes, 4)) {
+            runtime_pad_set_prompt_mode(cur - 1);
         }
     }
 }

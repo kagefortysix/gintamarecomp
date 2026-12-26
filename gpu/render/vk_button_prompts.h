@@ -73,7 +73,7 @@ private:
     u32 generation = 0;
     bool active = false;
     std::vector<bool> drawn;
-    std::vector<u32> small; ///< the icons at the game's size (atlas cells), a layer after another
+    std::vector<u32> icons_128; ///< full 128x128 RGBA8 icons (resampled to any atlas cell size)
     std::unordered_map<u64, Atlas> atlases; ///< by Image::image_uid
     std::map<std::tuple<u32, bool, bool, u32>, vk::UniqueImageView> views;
     vk::UniqueDescriptorSetLayout decode_set_layout;

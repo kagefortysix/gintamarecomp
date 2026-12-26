@@ -157,6 +157,8 @@ void TellMonitor(SDL_Window* window) {
 
 } // namespace
 
+extern "C" void gintama_apply_window_icon(void* sdl_window);
+
 WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}, height{height_} {
     // Wayland with display scaling (KDE at 200%, #328/#234): the window in the monitor's pixels,
     // as SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1 does; text was soft, drawn at the logical size and
@@ -189,8 +191,8 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     if (gamescope && !(fullscreen && fullscreen[0] == '1')) {
         std::printf("Display: gamescope: fullscreen\n");
     }
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
-                           gamescope || (fullscreen && fullscreen[0] == '1'));
+    const bool want_fullscreen = gamescope || (fullscreen && fullscreen[0] == '1');
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, want_fullscreen);
     // Issue #234: the swapchain at the display's pixels on a scaled desktop (Wayland 200%), not at
     // the logical size stretched by the compositor. Sizes below are read in pixels already.
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
@@ -198,6 +200,37 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     ASSERT_MSG(window, "Failed to create window: {}", SDL_GetError());
+    gintama_apply_window_icon(window);
+    // In windowed mode, keep the entire window (including titlebar, minimize/maximize/close
+    // buttons, and bottom border) strictly inside the monitor's usable work area so choosing a
+    // resolution equal to the monitor (e.g. 1440x900 on a 1440x900 display) never pushes the
+    // titlebar off-screen.
+    if (!want_fullscreen) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(display, &usable)) {
+            int bt = 32, bl = 8, bb = 8, br = 8;
+            SDL_GetWindowBordersSize(window, &bt, &bl, &bb, &br);
+            const int max_w = std::max(320, usable.w - bl - br);
+            const int max_h = std::max(240, usable.h - bt - bb);
+            int cur_w = width_, cur_h = height_;
+            SDL_GetWindowSize(window, &cur_w, &cur_h);
+            if (cur_w >= max_w && cur_h >= max_h) {
+                // Requested resolution fills the monitor in Windowed mode: maximize cleanly so
+                // Windows DWM snaps flush edge-to-edge (no 7-8px invisible resize-border gaps)
+                // while keeping the titlebar (_, [], X) and taskbar intact.
+                SDL_MaximizeWindow(window);
+            } else {
+                if (cur_w > max_w || cur_h > max_h) {
+                    cur_w = std::min(cur_w, max_w);
+                    cur_h = std::min(cur_h, max_h);
+                    SDL_SetWindowSize(window, cur_w, cur_h);
+                }
+                const int pos_x = usable.x + bl + (max_w - cur_w) / 2;
+                const int pos_y = usable.y + bt + (max_h - cur_h) / 2;
+                SDL_SetWindowPosition(window, pos_x, pos_y);
+            }
+        }
+    }
     // The cursor over the game: the port's own (BB_CURSOR=0: the system's).
     if (SDL_Cursor* cursor = BbCursor::Create()) {
         SDL_SetCursor(cursor);

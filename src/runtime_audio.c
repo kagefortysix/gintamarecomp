@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "../gpu/shim/bb_env.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,7 @@
 #define VOLUME_0DB 32768
 
 typedef struct {
-    int used, type, channels, is_float, frames, sample_bytes, std_layout;
+    int used, type, channels, out_channels, is_float, frames, sample_bytes, std_layout;
     int32_t volume[8];
     SDL_AudioStream *stream;
     uint64_t next_deadline_ns; /* next return of sceAudioOutOutput */
@@ -109,11 +110,12 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
     Port *p=&ports[id];
     memset(p,0,sizeof(*p));
     pthread_mutex_init(&p->lock,NULL);
-    p->used=1; p->type=type; p->channels=channels[format]; p->is_float=format>=3 && format!=6;
+    p->used=1; p->type=type; p->channels=channels[format]; p->out_channels=(p->channels==8) ? 2 : p->channels;
+    p->is_float=format>=3 && format!=6;
     p->sample_bytes=p->is_float ? 4 : 2; p->frames=(int)length; p->std_layout=format>=6;
     for (int c=0;c<8;++c) p->volume[c]=VOLUME_0DB;
     if (sdl_audio()) {
-        SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->channels, 48000};
+        SDL_AudioSpec spec={p->is_float ? SDL_AUDIO_F32 : SDL_AUDIO_S16, p->out_channels, 48000};
         p->stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
         if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
         else fprintf(stderr,"Runtime: SDL audio stream failed (%s); port %d uses the timer sink\n",SDL_GetError(),id);
@@ -145,6 +147,11 @@ static ABI int32_t audio_close(int32_t handle) {
     pthread_mutex_unlock(&table_lock);
     return p ? 0 : error;
 }
+static inline float soft_limit(float x) {
+    if (x > 0.95f) return 0.95f + 0.05f * tanhf((x - 0.95f) / 0.05f);
+    if (x < -0.95f) return -0.95f + 0.05f * tanhf((x + 0.95f) / 0.05f);
+    return x;
+}
 /* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
 static int32_t output_port(int32_t handle, const void *data, int pace) {
     int32_t error=0;
@@ -153,20 +160,54 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
     pthread_mutex_lock(&p->lock);
-    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
+    size_t samples=(size_t)p->frames*(size_t)p->channels;
+    size_t out_bytes=(size_t)p->frames*(size_t)p->out_channels*(size_t)p->sample_bytes;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
-        /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
+        /* Apply per-channel volume. PS4 8ch ports are downmixed to 2ch stereo using standard
+         * ITU weights (avoiding SDL's heavy -10 dB 7.1->2.0 attenuation), and DualShock 4 pad
+         * speaker ports (type 4) are balanced so UI/controller chimes don't overpower BGM/SFX. */
         unsigned char converted[2048*8*4];
-        static const int remap[8]={0,1,2,3,6,7,4,5};
-        for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
-            int target=p->channels==8 && !p->std_layout ? remap[c] : c;
-            size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
-            float gain=(float)p->volume[c]/VOLUME_0DB;
-            if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
-            else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
+        float port_scale = 1.0f;
+        if (p->type == 4) {
+            static float pad_gain = -1.0f;
+            if (pad_gain < 0.0f) {
+                const char *env = bb_env("BB_PAD_SPEAKER_GAIN");
+                pad_gain = (env && *env) ? (float)atof(env) : 0.55f;
+                if (pad_gain < 0.0f) pad_gain = 0.0f;
+                if (pad_gain > 2.0f) pad_gain = 2.0f;
+            }
+            port_scale = pad_gain;
         }
-        if (p->dump) fwrite(converted,1,bytes,p->dump);
+        if (p->channels == 8 && p->out_channels == 2) {
+            for (size_t f=0;f<(size_t)p->frames;++f) {
+                float ch[8];
+                for (int c=0;c<8;++c) {
+                    size_t from=f*8u+(size_t)c;
+                    float gain=((float)p->volume[c]/VOLUME_0DB)*port_scale;
+                    if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); ch[c]=v*gain; }
+                    else { int16_t v; memcpy(&v,(const char *)data+from*2,2); ch[c]=((float)v/32768.0f)*gain; }
+                }
+                float l = soft_limit(ch[0] + 0.7071f * ch[2] + 0.50f * (ch[4] + ch[6]) + 0.25f * ch[3]);
+                float r = soft_limit(ch[1] + 0.7071f * ch[2] + 0.50f * (ch[5] + ch[7]) + 0.25f * ch[3]);
+                if (p->is_float) {
+                    memcpy(converted+(f*2u+0u)*4,&l,4);
+                    memcpy(converted+(f*2u+1u)*4,&r,4);
+                } else {
+                    int16_t il=(int16_t)(l*32767.0f), ir=(int16_t)(r*32767.0f);
+                    memcpy(converted+(f*2u+0u)*2,&il,2);
+                    memcpy(converted+(f*2u+1u)*2,&ir,2);
+                }
+            }
+        } else {
+            for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
+                size_t idx=f*(size_t)p->channels+(size_t)c;
+                float gain=((float)p->volume[c]/VOLUME_0DB)*port_scale;
+                if (p->is_float) { float v; memcpy(&v,(const char *)data+idx*4,4); v=soft_limit(v*gain); memcpy(converted+idx*4,&v,4); }
+                else { int16_t v; memcpy(&v,(const char *)data+idx*2,2); float fv=soft_limit(((float)v/32768.0f)*gain); int16_t ov=(int16_t)(fv*32767.0f); memcpy(converted+idx*2,&ov,2); }
+            }
+        }
+        if (p->dump) fwrite(converted,1,out_bytes,p->dump);
         if (p->stats) {
             uint64_t now=now_ns();
             if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=1<<30; }
@@ -193,19 +234,19 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         if (p->stream) {
             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
-            int low=2*(int)bytes, queued=SDL_GetAudioStreamQueued(p->stream);
-            if (queued<(int)bytes) {
+            int low=2*(int)out_bytes, queued=SDL_GetAudioStreamQueued(p->stream);
+            if (queued<(int)out_bytes) {
                 static const unsigned char silence[2048*8*4];
-                SDL_PutAudioStreamData(p->stream,silence,low-queued<(int)bytes ? low-queued : (int)bytes);
+                SDL_PutAudioStreamData(p->stream,silence,low-queued<(int)out_bytes ? low-queued : (int)out_bytes);
                 queued=low;
             }
             if (!p->window_count || queued<p->window_min) p->window_min=queued;
             if (++p->window_count==32) {
-                p->adjust_ns=p->window_min>low+2*(int)bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
+                p->adjust_ns=p->window_min>low+2*(int)out_bytes ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
                 p->window_count=0;
             }
             p->next_deadline_ns+=(uint64_t)p->adjust_ns;
-            SDL_PutAudioStreamData(p->stream,converted,(int)bytes);
+            SDL_PutAudioStreamData(p->stream,converted,(int)out_bytes);
         }
         ++buffers_out;
     }

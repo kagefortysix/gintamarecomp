@@ -4,11 +4,23 @@
 // Uses SDL3 + SDL_Renderer + Dear ImGui and loads official art dynamically at runtime
 // from the user's own dump (<game_dir>/sce_sys/pic1.png and icon0.png) via FFmpeg.
 #include "gintama_launcher.h"
+#include "bbport_trophy_data.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 #include <imgui.h>
+
+extern "C" int bbgpu_trophy_decrypt_now(const char* sce_sys, const char* user_dir, const char* key_hex);
+extern "C" int runtime_file_host_path(const char* guest, char* out, std::size_t size);
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
 
@@ -21,20 +33,37 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
+
+fs::path ExeDir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return fs::path(buf).parent_path();
+#else
+    char buf[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) return fs::path(std::string(buf, size_t(n))).parent_path();
+#endif
+    return fs::current_path();
+}
 
 void SetEnvVar(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -250,6 +279,15 @@ constexpr const char* kTexQualValues[] = {"auto", "full", "half", "quarter"};
 constexpr const char* kTexQualLabels[] = {"Auto", "Full (Original)", "Half (Low VRAM)", "Quarter"};
 constexpr int kTexQualCount = 4;
 
+constexpr const char* kPromptStyleValues[] = {"auto", "playstation", "xbox", "keyboard"};
+constexpr const char* kPromptStyleLabels[] = {
+    "Auto (Follow Active Device)",
+    "PlayStation (PS4 Original)",
+    "Xbox (A / B / X / Y)",
+    "Keyboard & Mouse (Bound Keys)",
+};
+constexpr int kPromptStyleCount = 4;
+
 enum GpuVendor { GPU_UNKNOWN = 0, GPU_AMD, GPU_NVIDIA, GPU_INTEL };
 
 struct GpuProbeInfo {
@@ -431,6 +469,7 @@ struct LauncherState {
     bool show_fps = false;
 
     bool audio_enabled = true;
+    int prompt_style_idx = 0; // 0=Auto, 1=PlayStation, 2=Xbox, 3=Keyboard
     bool mouse_look = false;
     int pad_deadzone = 5;
     bool save_log = false;
@@ -440,10 +479,18 @@ struct LauncherState {
     std::map<std::string, std::string> extra_ini;
 
     void LoadDefaults(const GintamaLaunchConfig* cfg) {
-        std::snprintf(game_dir, sizeof(game_dir), "%s",
-                      (cfg && cfg->game_dir[0]) ? cfg->game_dir : "D:\\ps4\\gintama");
-        std::snprintf(user_dir, sizeof(user_dir), "%s",
-                      (cfg && cfg->user_dir[0]) ? cfg->user_dir : "out\\gintama-user");
+        std::string def_game;
+        if (cfg && cfg->game_dir[0]) {
+            def_game = cfg->game_dir;
+        } else {
+            fs::path local_game = ExeDir() / "game";
+            std::error_code ec;
+            if (fs::is_regular_file(local_game / "eboot.bin", ec)) def_game = local_game.string();
+        }
+        std::string def_user = (cfg && cfg->user_dir[0]) ? std::string(cfg->user_dir)
+                                                         : (ExeDir() / "user").string();
+        std::snprintf(game_dir, sizeof(game_dir), "%s", def_game.c_str());
+        std::snprintf(user_dir, sizeof(user_dir), "%s", def_user.c_str());
         std::snprintf(user_name, sizeof(user_name), "Gintoki");
         language_idx = 0;
         display_idx = 0;
@@ -461,6 +508,7 @@ struct LauncherState {
         fast_memory = true;
         show_fps = false;
         audio_enabled = true;
+        prompt_style_idx = 0;
         mouse_look = false;
         pad_deadzone = 5;
         save_log = false;
@@ -497,6 +545,8 @@ struct LauncherState {
             else if (k == "launcher.res_w") {
                 int w = std::atoi(v.c_str());
                 for (int i = 0; i < kResCount; ++i) if (kResPresets[i].w == w) res_idx = i;
+            } else if (k == "launcher.res_h") {
+                // Derived from res_idx; ignore so it doesn't duplicate into extra_ini.
             } else if (k == "launcher.fps_limit") {
                 int fps = std::atoi(v.c_str());
                 for (int i = 0; i < kFpsCount; ++i) if (kFpsValues[i] == fps) fps_idx = i;
@@ -521,7 +571,9 @@ struct LauncherState {
             } else if (k == "launcher.fast_memory") fast_memory = std::atoi(v.c_str()) != 0;
             else if (k == "show_fps") show_fps = std::atoi(v.c_str()) != 0;
             else if (k == "launcher.audio") audio_enabled = std::atoi(v.c_str()) != 0;
-            else if (k == "mouse_look") mouse_look = std::atoi(v.c_str()) != 0;
+            else if (k == "button_prompts") {
+                for (int i = 0; i < kPromptStyleCount; ++i) if (v == kPromptStyleValues[i]) prompt_style_idx = i;
+            } else if (k == "mouse_look") mouse_look = std::atoi(v.c_str()) != 0;
             else if (k == "launcher.pad_deadzone") pad_deadzone = std::clamp(std::atoi(v.c_str()), 0, 50);
             else if (k == "launcher.save_log") save_log = std::atoi(v.c_str()) != 0;
             else if (k == "launcher.skip_cpu_check") skip_cpu_check = std::atoi(v.c_str()) != 0;
@@ -574,6 +626,7 @@ struct LauncherState {
         f << "texture_quality=" << kTexQualValues[tex_qual_idx] << "\n";
         f << "low_latency=" << kLowLatencyValues[low_latency_idx] << "\n";
         f << "show_fps=" << (show_fps ? 1 : 0) << "\n";
+        f << "button_prompts=" << kPromptStyleValues[prompt_style_idx] << "\n";
         f << "mouse_look=" << (mouse_look ? 1 : 0) << "\n";
         for (int i = 0; i < kControlCount; ++i) f << "key." << kControls[i].ini_key << "=" << key_binds[i] << "\n";
         for (const auto& [k, v] : extra_ini) f << k << "=" << v << "\n";
@@ -608,6 +661,8 @@ struct LauncherState {
         SetEnvVar("BB_FRAME_GEN", kFrameGenValues[frame_gen_idx]);
         SetEnvVar("BB_LAYER_MEMORY", fast_memory ? "0" : "1");
         SetEnvVar("BB_PAD_DEADZONE", std::to_string(pad_deadzone));
+        SetEnvVar("BB_BUTTON_PROMPTS", "1");
+        SetEnvVar("BB_BUTTON_PROMPTS_STYLE", kPromptStyleValues[prompt_style_idx]);
         if (!audio_enabled) SetEnvVar("BB_AUDIO", "none");
         if (save_log) SetEnvVar("BB_SAVE_LOG", "1");
         if (skip_cpu_check) SetEnvVar("BB_SKIP_CPU_CHECK", "1");
@@ -636,7 +691,7 @@ void SDLCALL OnFolderPicked(void* userdata, const char* const* filelist, int fil
 std::string QuoteArg(const std::string& s) { return "\"" + s + "\""; }
 
 bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
-    fs::path out_dir = cfg->out_dir[0] ? fs::path(cfg->out_dir) : fs::path("out/gintama-run");
+    fs::path out_dir = cfg->out_dir[0] ? fs::path(cfg->out_dir) : (ExeDir() / "runtime");
     fs::path boot_path = out_dir / "boot-linked.bin";
     fs::path content_path = out_dir / "content.bin";
     fs::path marker_path = out_dir / "game_dir.txt";
@@ -653,9 +708,16 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
     const bool need_prepare = (prev_dir != cfg->game_dir) || !fs::is_regular_file(boot_path) ||
                               !fs::is_regular_file(content_path);
     if (need_prepare) {
-        fs::path scripts_dir = fs::is_directory("scripts") ? fs::path("scripts") : fs::path("../../scripts");
-        if (!fs::is_regular_file(scripts_dir / "prepare.py")) {
-            status_err = "scripts/prepare.py not found.";
+        fs::path scripts_dir;
+        const fs::path exe_dir = ExeDir();
+        for (const fs::path& cand : {exe_dir / "scripts", fs::path("scripts"), exe_dir / ".." / ".." / "scripts"}) {
+            if (fs::is_regular_file(cand / "prepare.py", ec)) {
+                scripts_dir = cand;
+                break;
+            }
+        }
+        if (scripts_dir.empty()) {
+            status_err = "scripts/prepare.py not found next to gintama.exe.";
             return false;
         }
 #ifdef _WIN32
@@ -670,7 +732,7 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
         std::string cmd3 =
             py + " " + QuoteArg((scripts_dir / "content_profile.py").string()) + " " + g + " --out " + o + " --sku full";
         if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0 || std::system(cmd3.c_str()) != 0) {
-            status_err = "Failed to prepare PS4 dump (check eboot.bin & sce_module/libc.prx).";
+            status_err = "Failed to prepare PS4 dump (ensure Python 3 is installed & eboot.bin is decrypted).";
             return false;
         }
         std::ofstream mf(marker_path, std::ios::trunc);
@@ -775,7 +837,7 @@ void DrawBackdrop(ImDrawList* dl, int ww, int wh, const GfxTex& bg, bool dim_for
 
 bool DrawSidebarNavItem(const char* label, bool active) {
     const float w = ImGui::GetContentRegionAvail().x;
-    const float h = 38.0f;
+    const float h = 34.0f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImVec2 p1(p0.x + w, p0.y + h);
 
@@ -786,7 +848,7 @@ bool DrawSidebarNavItem(const char* label, bool active) {
     if (active) {
         dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 22), 4.0f);
         // Crisp 3px vermilion hanko accent bar on the left
-        dl->AddRectFilled(ImVec2(p0.x, p0.y + 6.0f), ImVec2(p0.x + 3.5f, p1.y - 6.0f),
+        dl->AddRectFilled(ImVec2(p0.x, p0.y + 5.0f), ImVec2(p0.x + 3.5f, p1.y - 5.0f),
                           IM_COL32(214, 62, 60, 255), 2.0f);
     } else if (hovered) {
         dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 11), 4.0f);
@@ -795,11 +857,427 @@ bool DrawSidebarNavItem(const char* label, bool active) {
     ImVec2 ts = ImGui::CalcTextSize(label);
     ImU32 tcol = active ? IM_COL32(248, 246, 242, 255)
                         : (hovered ? IM_COL32(228, 226, 222, 255) : IM_COL32(172, 173, 179, 255));
-    dl->AddText(ImVec2(p0.x + 16.0f, p0.y + (h - ts.y) * 0.5f), tcol, label);
+    dl->AddText(ImVec2(p0.x + 15.0f, p0.y + (h - ts.y) * 0.5f), tcol, label);
     return clicked;
 }
 
-void DrawButtonBadge(BadgeKind kind, const char* tag) {
+void OpenFolderInExplorer(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    fs::path abs_p = fs::weakly_canonical(dir, ec);
+    std::string p = (ec ? dir : abs_p).string();
+    std::replace(p.begin(), p.end(), '\\', '/');
+#ifdef _WIN32
+    std::string url = "file:///" + p;
+#else
+    std::string url = "file://" + p;
+#endif
+    SDL_OpenURL(url.c_str());
+}
+
+std::string FormatSize(uint64_t bytes) {
+    char buf[48];
+    if (bytes >= (1ULL << 20)) std::snprintf(buf, sizeof(buf), "%.2f MB", double(bytes) / double(1ULL << 20));
+    else if (bytes >= 1024ULL) std::snprintf(buf, sizeof(buf), "%.1f KB", double(bytes) / 1024.0);
+    else std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    return buf;
+}
+
+std::string FormatFileTime(fs::file_time_type ft) {
+    auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+    std::time_t tt = std::chrono::system_clock::to_time_t(sctp);
+    std::tm tm_local{};
+#ifdef _WIN32
+    localtime_s(&tm_local, &tt);
+#else
+    localtime_r(&tt, &tm_local);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_local);
+    return buf;
+}
+
+std::string TimestampTag() {
+    std::time_t tt = std::time(nullptr);
+    std::tm tm_local{};
+#ifdef _WIN32
+    localtime_s(&tm_local, &tt);
+#else
+    localtime_r(&tt, &tm_local);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_local);
+    return buf;
+}
+
+struct SaveSlotInfo {
+    std::string name;
+    fs::path path;
+    int file_count = 0;
+    uint64_t total_bytes = 0;
+    std::string modified;
+};
+
+struct SaveManager {
+    fs::path save_root;
+    fs::path backup_root;
+    std::string title_id;
+    std::vector<SaveSlotInfo> slots;
+    std::vector<SaveSlotInfo> backups;
+
+    static void DirStats(const fs::path& dir, int& files, uint64_t& bytes, fs::file_time_type& newest, bool& has_time) {
+        std::error_code ec;
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        fs::recursive_directory_iterator end;
+        while (!ec && it != end) {
+            std::error_code eec;
+            if (it->is_regular_file(eec) && !eec) {
+                ++files;
+                uint64_t sz = it->file_size(eec);
+                if (!eec) bytes += sz;
+                auto wt = it->last_write_time(eec);
+                if (!eec && (!has_time || wt > newest)) {
+                    newest = wt;
+                    has_time = true;
+                }
+            }
+            it.increment(ec);
+        }
+    }
+
+    void Refresh(const std::string& user_dir, const std::string& tid) {
+        slots.clear();
+        backups.clear();
+        title_id = tid.empty() ? "CUSA08279" : tid;
+        fs::path uroot = user_dir.empty() ? (ExeDir() / "user") : fs::path(user_dir);
+        save_root = uroot / "savedata" / "1" / title_id;
+        backup_root = uroot / "save_backups";
+
+        std::error_code ec;
+        if (fs::is_directory(save_root, ec) && !ec) {
+            fs::directory_iterator it(save_root, fs::directory_options::skip_permission_denied, ec);
+            fs::directory_iterator end;
+            while (!ec && it != end) {
+                std::error_code eec;
+                if (it->is_directory(eec) && !eec) {
+                    std::string nm = it->path().filename().string();
+                    if (!nm.empty() && nm[0] != '.' && !nm.ends_with(".sce_sys")) {
+                        SaveSlotInfo si;
+                        si.name = nm;
+                        si.path = it->path();
+                        fs::file_time_type newest{};
+                        bool has_time = false;
+                        DirStats(it->path(), si.file_count, si.total_bytes, newest, has_time);
+                        si.modified = has_time ? FormatFileTime(newest) : "-";
+                        slots.push_back(std::move(si));
+                    }
+                }
+                it.increment(ec);
+            }
+            std::sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+        }
+
+        ec.clear();
+        if (fs::is_directory(backup_root, ec) && !ec) {
+            fs::directory_iterator it(backup_root, fs::directory_options::skip_permission_denied, ec);
+            fs::directory_iterator end;
+            while (!ec && it != end) {
+                std::error_code eec;
+                if (it->is_directory(eec) && !eec) {
+                    std::string nm = it->path().filename().string();
+                    // Skip hidden / staging backup folders (.tmp_*)
+                    if (!nm.empty() && nm[0] != '.') {
+                        SaveSlotInfo bi;
+                        bi.name = nm;
+                        bi.path = it->path();
+                        fs::file_time_type newest{};
+                        bool has_time = false;
+                        DirStats(it->path(), bi.file_count, bi.total_bytes, newest, has_time);
+                        bi.modified = has_time ? FormatFileTime(newest) : "-";
+                        backups.push_back(std::move(bi));
+                    }
+                }
+                it.increment(ec);
+            }
+            std::sort(backups.begin(), backups.end(), [](const auto& a, const auto& b) { return a.name > b.name; });
+        }
+    }
+
+    bool BackupNow(std::string& msg) {
+        std::error_code ec;
+        if (!fs::is_directory(save_root, ec) || slots.empty()) {
+            msg = "No save slots found to back up.";
+            return false;
+        }
+        const std::string tag = title_id + "_" + TimestampTag();
+        fs::path stage = backup_root / (".tmp_" + tag);
+        fs::path dst = backup_root / tag;
+        fs::create_directories(backup_root, ec);
+        if (ec) {
+            msg = "Backup failed: " + ec.message();
+            return false;
+        }
+        std::error_code clean_ec;
+        fs::remove_all(stage, clean_ec);
+        fs::create_directories(stage, ec);
+        if (!ec) {
+            fs::copy(save_root, stage, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        }
+        if (ec) {
+            fs::remove_all(stage, clean_ec);
+            msg = "Backup failed: " + ec.message();
+            return false;
+        }
+        fs::rename(stage, dst, ec);
+        if (ec) {
+            fs::remove_all(stage, clean_ec);
+            msg = "Backup failed: " + ec.message();
+            return false;
+        }
+        msg = "Backup created: " + dst.filename().string();
+        return true;
+    }
+
+    bool ImportFromFolder(const fs::path& src, std::string& msg) {
+        std::error_code ec;
+        if (!fs::is_directory(src, ec) || ec) {
+            msg = "Selected folder does not exist.";
+            return false;
+        }
+        bool backed_up = false;
+        if (!slots.empty()) {
+            std::string backup_err;
+            if (!BackupNow(backup_err)) {
+                msg = "Import cancelled: could not back up existing save (" + backup_err + ")";
+                return false;
+            }
+            backed_up = true;
+        }
+        fs::create_directories(save_root, ec);
+        if (ec) {
+            msg = "Import failed: " + ec.message();
+            return false;
+        }
+        // Check if src contains subdirectories (e.g. a CUSA08279 / backup folder) or direct save files (savedata000)
+        bool has_subdirs = false;
+        {
+            fs::directory_iterator it(src, fs::directory_options::skip_permission_denied, ec);
+            fs::directory_iterator end;
+            while (!ec && it != end) {
+                std::error_code eec;
+                if (it->is_directory(eec) && !eec) {
+                    has_subdirs = true;
+                    break;
+                }
+                it.increment(ec);
+            }
+        }
+        ec.clear();
+        if (has_subdirs) {
+            fs::copy(src, save_root, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        } else {
+            fs::path slot_dst = save_root / src.filename();
+            fs::create_directories(slot_dst, ec);
+            if (!ec) {
+                fs::copy(src, slot_dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+            }
+        }
+        if (ec) {
+            msg = "Import failed: " + ec.message();
+            return false;
+        }
+        msg = backed_up
+                  ? ("Imported save data from " + src.filename().string() + " (previous save auto-backed up).")
+                  : ("Imported save data from " + src.filename().string() + ".");
+        return true;
+    }
+
+    bool RestoreBackup(const fs::path& bpath, std::string& msg) {
+        std::error_code ec;
+        if (!fs::is_directory(bpath, ec)) {
+            msg = "Backup folder not found.";
+            return false;
+        }
+        fs::create_directories(save_root, ec);
+        fs::copy(bpath, save_root, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            msg = "Restore failed: " + ec.message();
+            return false;
+        }
+        msg = "Restored save backup: " + bpath.filename().string();
+        return true;
+    }
+};
+
+struct TrophyUiItem {
+    int id = 0;
+    char grade = '?'; // P, G, S, B, ?
+    bool hidden = false;
+    bool unlocked = false;
+    std::string name;
+    std::string detail;
+    std::string unlocked_at;
+    fs::path icon_path;
+};
+
+struct TrophyManager {
+    bool loaded = false;
+    bool icons_loaded = false;
+    bool xml_decrypted = false;
+    std::string np_comm_id;
+    fs::path trophy_folder;
+    std::vector<TrophyUiItem> items;
+    std::unordered_map<int, GfxTex> textures;
+
+    void ClearTextures() {
+        for (auto& [id, t] : textures) t.Destroy();
+        textures.clear();
+        icons_loaded = false;
+    }
+
+    static std::vector<uint8_t> ReadBytes(const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return f ? std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {}) : std::vector<uint8_t>{};
+    }
+
+    void Refresh(const std::string& game_dir, const std::string& user_dir, int lang_code) {
+        ClearTextures();
+        items.clear();
+        loaded = true;
+        xml_decrypted = false;
+        np_comm_id.clear();
+        if (game_dir.empty()) return;
+
+        fs::path sys = fs::path(game_dir) / "sce_sys";
+        auto comm = BbTrophy::NpCommId(ReadBytes(sys / "npbind.dat"));
+        if (!comm) return;
+        np_comm_id = *comm;
+
+        fs::path uroot = user_dir.empty() ? (ExeDir() / "user") : fs::path(user_dir);
+        trophy_folder = uroot / "trophy" / np_comm_id;
+
+        // Ensure unencrypted PNG icons are extracted once so every trophy displays its real artwork
+        bbgpu_trophy_decrypt_now(sys.string().c_str(), uroot.string().c_str(), "");
+
+        std::set<int> unlocked_ids;
+        std::unordered_map<int, std::string> timestamps;
+        if (std::ifstream uf(trophy_folder / "unlocked.txt"); uf) {
+            for (std::string line; std::getline(uf, line);) {
+                if (!line.empty() && line[0] != '#') unlocked_ids.insert(std::atoi(line.c_str()));
+            }
+        }
+        if (std::ifstream jf(uroot / "trophies.jsonl"); jf) {
+            for (std::string line; std::getline(jf, line);) {
+                auto tid_pos = line.find("\"trophy_id\":");
+                if (tid_pos == std::string::npos) continue;
+                int id = std::atoi(line.c_str() + tid_pos + 12);
+                unlocked_ids.insert(id);
+                auto ts_pos = line.find("\"unlocked_at\":\"");
+                if (ts_pos != std::string::npos) {
+                    auto ts_end = line.find('"', ts_pos + 15);
+                    if (ts_end != std::string::npos) {
+                        std::string ts = line.substr(ts_pos + 15, ts_end - (ts_pos + 15));
+                        if (ts.size() >= 16) ts = ts.substr(0, 10) + " " + ts.substr(11, 5);
+                        timestamps[id] = ts;
+                    }
+                }
+            }
+        }
+
+        // Load decrypted XML names/details if available (TROP_XX.XML else TROP.XML), otherwise use
+        // built-in public Gintama Rumble trophy metadata so every user gets full titles/descriptions
+        // out-of-the-box without importing or supplying a key.
+        char lang_xml[32];
+        std::snprintf(lang_xml, sizeof(lang_xml), "TROP_%02d.XML", lang_code);
+        fs::path xml_path = trophy_folder / lang_xml;
+        std::error_code ec;
+        if (!fs::is_regular_file(xml_path, ec)) xml_path = trophy_folder / "TROP.XML";
+        std::vector<BbTrophy::Trophy> parsed;
+        if (fs::is_regular_file(xml_path, ec)) {
+            auto bytes = ReadBytes(xml_path);
+            parsed = BbTrophy::ParseTrophies(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        }
+        if (parsed.empty()) {
+            parsed = BbTrophy::FallbackTrophiesFor(np_comm_id, "");
+        }
+        if (!parsed.empty()) {
+            xml_decrypted = true;
+            for (const auto& t : parsed) {
+                TrophyUiItem it;
+                it.id = t.id;
+                it.grade = t.grade;
+                it.hidden = t.hidden;
+                it.unlocked = unlocked_ids.contains(t.id);
+                it.name = t.name.empty() ? ("Trophy #" + std::to_string(t.id)) : t.name;
+                it.detail = t.detail;
+                if (auto ts = timestamps.find(t.id); ts != timestamps.end()) it.unlocked_at = ts->second;
+                char png[32];
+                std::snprintf(png, sizeof(png), "TROP%03d.PNG", t.id);
+                if (fs::is_regular_file(trophy_folder / png, ec)) it.icon_path = trophy_folder / png;
+                items.push_back(std::move(it));
+            }
+        }
+
+        // Fallback (no trophy key yet): enumerate all extracted TROP###.PNG icons directly from trophy00.trp.
+        // Detect distinct grade buckets by PNG size when trophies use per-grade icons (as Gintama Rumble does:
+        // 0 = Platinum, 1..3 = Gold, 4..9 = Silver, 10..49 = Bronze).
+        if (items.empty() && fs::is_directory(trophy_folder, ec)) {
+            std::vector<uintmax_t> distinct_sizes;
+            for (int id = 0; id < 128; ++id) {
+                char png[32];
+                std::snprintf(png, sizeof(png), "TROP%03d.PNG", id);
+                fs::path pp = trophy_folder / png;
+                if (!fs::is_regular_file(pp, ec)) continue;
+                uintmax_t fsz = fs::file_size(pp, ec);
+                if (std::find(distinct_sizes.begin(), distinct_sizes.end(), fsz) == distinct_sizes.end()) {
+                    distinct_sizes.push_back(fsz);
+                }
+                char inferred_grade = (id == 0) ? 'P' : '?';
+                if (distinct_sizes.size() <= 4) {
+                    auto it_sz = std::find(distinct_sizes.begin(), distinct_sizes.end(), fsz);
+                    size_t bucket = size_t(it_sz - distinct_sizes.begin());
+                    constexpr char kBuckets[4] = {'P', 'G', 'S', 'B'};
+                    if (bucket < 4) inferred_grade = kBuckets[bucket];
+                }
+                TrophyUiItem it;
+                it.id = id;
+                it.grade = inferred_grade;
+                it.unlocked = unlocked_ids.contains(id);
+                it.name = (id == 0) ? "Trophy #00 (Platinum)" : ("Trophy #" + std::to_string(id));
+                it.detail = "Import TROP.XML or enter optional PS4 Trophy Key above to display title & description.";
+                if (auto ts = timestamps.find(id); ts != timestamps.end()) it.unlocked_at = ts->second;
+                it.icon_path = pp;
+                items.push_back(std::move(it));
+            }
+        }
+    }
+
+    void EnsureIconsLoaded(SDL_Renderer* r) {
+        if (icons_loaded) return;
+        icons_loaded = true;
+        for (const auto& it : items) {
+            if (!it.icon_path.empty()) {
+                GfxTex t;
+                if (t.LoadFromPng(r, it.icon_path)) textures[it.id] = t;
+            }
+        }
+    }
+};
+
+const char* XboxTagFor(const char* ps_tag) {
+    if (std::strcmp(ps_tag, "L1") == 0) return "LB";
+    if (std::strcmp(ps_tag, "R1") == 0) return "RB";
+    if (std::strcmp(ps_tag, "L2") == 0) return "LT";
+    if (std::strcmp(ps_tag, "R2") == 0) return "RT";
+    if (std::strcmp(ps_tag, "L3") == 0) return "LS";
+    if (std::strcmp(ps_tag, "R3") == 0) return "RS";
+    if (std::strcmp(ps_tag, "OPT") == 0) return "MNU";
+    if (std::strcmp(ps_tag, "PAD") == 0) return "VW";
+    return ps_tag;
+}
+
+void DrawButtonBadge(BadgeKind kind, const char* tag, bool xbox_style) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 cur = ImGui::GetCursorScreenPos();
     const float h = ImGui::GetFrameHeight();
@@ -810,7 +1288,18 @@ void DrawButtonBadge(BadgeKind kind, const char* tag) {
         const ImVec2 center(cur.x + r + 2.0f, cy);
         dl->AddCircleFilled(center, r, IM_COL32(26, 27, 32, 240), 24);
         dl->AddCircle(center, r, IM_COL32(255, 255, 255, 45), 24, 1.2f);
-        if (kind == BADGE_CROSS) {
+        if (xbox_style) {
+            const char* ch = (kind == BADGE_CROSS)    ? "A"
+                           : (kind == BADGE_CIRCLE)   ? "B"
+                           : (kind == BADGE_SQUARE)   ? "X"
+                                                      : "Y";
+            ImU32 col = (kind == BADGE_CROSS)    ? IM_COL32(104, 198, 78, 255)
+                      : (kind == BADGE_CIRCLE)   ? IM_COL32(232, 74, 68, 255)
+                      : (kind == BADGE_SQUARE)   ? IM_COL32(74, 148, 242, 255)
+                                                 : IM_COL32(242, 200, 48, 255);
+            ImVec2 ts = ImGui::CalcTextSize(ch);
+            dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f), col, ch);
+        } else if (kind == BADGE_CROSS) {
             ImU32 col = IM_COL32(106, 176, 245, 255);
             dl->AddLine(ImVec2(center.x - 4.5f, center.y - 4.5f), ImVec2(center.x + 4.5f, center.y + 4.5f), col, 2.0f);
             dl->AddLine(ImVec2(center.x + 4.5f, center.y - 4.5f), ImVec2(center.x - 4.5f, center.y + 4.5f), col, 2.0f);
@@ -825,16 +1314,17 @@ void DrawButtonBadge(BadgeKind kind, const char* tag) {
         }
         ImGui::Dummy(ImVec2(32.0f, h));
     } else {
-        const ImVec2 sz(30.0f, 20.0f);
+        const char* shown = xbox_style ? XboxTagFor(tag) : tag;
+        const ImVec2 sz(32.0f, 20.0f);
         const ImVec2 p0(cur.x, cy - sz.y * 0.5f);
         const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
         ImU32 bg = (kind == BADGE_PILL) ? IM_COL32(42, 44, 52, 240) : IM_COL32(30, 31, 37, 210);
         dl->AddRectFilled(p0, p1, bg, 4.0f);
         dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 40), 4.0f);
-        ImVec2 ts = ImGui::CalcTextSize(tag);
+        ImVec2 ts = ImGui::CalcTextSize(shown);
         dl->AddText(ImVec2(p0.x + (sz.x - ts.x) * 0.5f, p0.y + (sz.y - ts.y) * 0.5f),
-                    IM_COL32(228, 226, 220, 240), tag);
-        ImGui::Dummy(ImVec2(32.0f, h));
+                    IM_COL32(228, 226, 220, 240), shown);
+        ImGui::Dummy(ImVec2(34.0f, h));
     }
 }
 
@@ -861,6 +1351,34 @@ void FormRowLabel(const char* label, const char* hint = nullptr) {
 }
 
 } // namespace
+
+extern "C" void gintama_apply_window_icon(void* sdl_window) {
+    if (!sdl_window) return;
+#ifdef _WIN32
+    SDL_PropertiesID wp = SDL_GetWindowProperties(static_cast<SDL_Window*>(sdl_window));
+    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (hwnd) {
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        HICON big_ico = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+        HICON sm_ico = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        if (big_ico) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_ico));
+        if (sm_ico) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(sm_ico));
+    }
+#else
+    char host_path[1024] = {};
+    if (runtime_file_host_path("/app0/sce_sys/icon0.png", host_path, sizeof(host_path)) != 0) return;
+    DecodedImage img;
+    if (!LoadPngRgba(fs::path(host_path), img) || img.rgba.empty()) return;
+    SDL_Surface* ico = SDL_CreateSurfaceFrom(img.width, img.height, SDL_PIXELFORMAT_RGBA32,
+                                             img.rgba.data(), img.width * 4);
+    if (ico) {
+        SDL_SetWindowIcon(static_cast<SDL_Window*>(sdl_window), ico);
+        SDL_DestroySurface(ico);
+    }
+#endif
+}
 
 extern "C" void gintama_launcher_apply_saved(GintamaLaunchConfig* cfg) {
     if (!cfg) return;
@@ -905,6 +1423,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         return 0;
     }
     SDL_SetWindowMinimumSize(window, 840, 540);
+    gintama_apply_window_icon(window);
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -967,22 +1486,36 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         }
         DecodedImage icon_rgba;
         if (tex_icon.LoadFromPng(renderer, sys / "icon0.png", &icon_rgba) && !icon_rgba.rgba.empty()) {
+#ifndef _WIN32
             SDL_Surface* ico = SDL_CreateSurfaceFrom(icon_rgba.width, icon_rgba.height, SDL_PIXELFORMAT_RGBA32,
                                                      icon_rgba.rgba.data(), icon_rgba.width * 4);
             if (ico) {
                 SDL_SetWindowIcon(window, ico);
                 SDL_DestroySurface(ico);
             }
+#endif
         }
     };
 
     SfoInfo sfo = InspectGameDir(st.game_dir);
     GpuProbeInfo gpu = ProbeVulkanGpu();
+    SaveManager saves;
+    saves.Refresh(st.user_dir, sfo.title_id);
+    TrophyManager trophies;
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
-    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=System
+    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=System
     int rebind_index = -1;
+    int trophy_filter = 0; // 0=All, 1=Unlocked, 2=Locked
+    bool show_hidden_trophies = false;
+    char trophy_key_buf[64] = "";
+    std::string save_status;
+    bool save_status_err = false;
+    fs::path pending_restore_path;
+    std::string pending_restore_name;
+    std::string trophy_status;
+    bool trophy_status_err = false;
     std::string status_msg;
     bool status_is_error = false;
     bool launch_play = false;
@@ -996,8 +1529,29 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", pick.chosen.c_str());
                     sfo = InspectGameDir(st.game_dir);
                     ReloadArtwork(st.game_dir);
-                } else {
+                    saves.Refresh(st.user_dir, sfo.title_id);
+                    trophies.loaded = false;
+                } else if (pick.target == 1) {
                     std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", pick.chosen.c_str());
+                    saves.Refresh(st.user_dir, sfo.title_id);
+                    trophies.loaded = false;
+                } else if (pick.target == 2) {
+                    save_status_err = !saves.ImportFromFolder(fs::path(pick.chosen), save_status);
+                    saves.Refresh(st.user_dir, sfo.title_id);
+                } else if (pick.target == 3) {
+                    std::error_code ec;
+                    fs::create_directories(trophies.trophy_folder, ec);
+                    fs::copy_file(fs::path(pick.chosen), trophies.trophy_folder / "TROP.XML",
+                                  fs::copy_options::overwrite_existing, ec);
+                    if (ec) {
+                        trophy_status = "Failed to import TROP.XML: " + ec.message();
+                        trophy_status_err = true;
+                    } else {
+                        trophy_status = "Imported TROP.XML successfully.";
+                        trophy_status_err = false;
+                        trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
+                        trophies.EnsureIconsLoaded(renderer);
+                    }
                 }
                 pick.ready = false;
             }
@@ -1064,13 +1618,13 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
 
         // ==================== LEFT SIDEBAR ====================
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.048f, 0.058f, 0.92f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 22.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
         ImGui::BeginChild("##Sidebar", ImVec2(sidebar_w, float(wh)),
                           ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
         {
             // Square 1:1 game emblem (preserves the original calligraphy aspect ratio cleanly)
             const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float art_sz = std::min(144.0f, avail_w);
+            const float art_sz = std::min(128.0f, avail_w);
             const float art_off_x = (avail_w - art_sz) * 0.5f;
             if (tex_icon.tex) {
                 ImVec2 cur = ImGui::GetCursorScreenPos();
@@ -1080,7 +1634,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     (ImTextureID)(uintptr_t)tex_icon.tex, p0, p1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                     IM_COL32(255, 255, 255, 255), 8.0f);
                 ImGui::GetWindowDrawList()->AddRect(p0, p1, IM_COL32(255, 255, 255, 42), 8.0f, 0, 1.0f);
-                ImGui::Dummy(ImVec2(avail_w, art_sz + 8.0f));
+                ImGui::Dummy(ImVec2(avail_w, art_sz + 6.0f));
             } else {
                 ImVec2 cur = ImGui::GetCursorScreenPos();
                 ImVec2 p0(cur.x, cur.y);
@@ -1113,11 +1667,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             ImGui::Spacing();
 
             // Bespoke left-accent navigation list
-            const char* nav_labels[] = {"Home", "Display", "Controls", "System"};
-            for (int i = 0; i < 4; ++i) {
+            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "System"};
+            for (int i = 0; i < 6; ++i) {
                 if (DrawSidebarNavItem(nav_labels[i], page == i)) {
                     page = i;
                     rebind_index = -1;
+                    if (page == 3) saves.Refresh(st.user_dir, sfo.title_id);
+                    if (page == 4) {
+                        if (!trophies.loaded) trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
+                        trophies.EnsureIconsLoaded(renderer);
+                    }
                 }
             }
 
@@ -1458,6 +2017,18 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     SectionHeading(font_sub, "Controls & Keybindings",
                                    "Click any keycap to remap. Esc cancels, Delete clears. Gamepads work automatically.");
 
+                    if (ImGui::BeginTable("##PromptRow", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("PL", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                        ImGui::TableSetupColumn("PR", ImGuiTableColumnFlags_WidthStretch, 0.58f);
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("In-Game Button Icons");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##PromptStyle", &st.prompt_style_idx, kPromptStyleLabels, kPromptStyleCount);
+                        ImGui::EndTable();
+                    }
+                    ImGui::Spacing();
+
                     if (ImGui::Button("Gintama Musou (WASD + J/K/L/I)")) st.ApplyPreset(true);
                     ImGui::SameLine();
                     if (ImGui::Button("Mouse + WASD")) st.ApplyPreset(false);
@@ -1492,7 +2063,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         for (int i = 0; i < kControlCount; ++i) {
                             ImGui::TableNextRow();
                             ImGui::TableSetColumnIndex(0);
-                            DrawButtonBadge(kControls[i].badge, kControls[i].short_tag);
+                            DrawButtonBadge(kControls[i].badge, kControls[i].short_tag, st.prompt_style_idx == 2);
                             ImGui::SameLine();
                             ImGui::AlignTextToFramePadding();
                             ImGui::TextUnformatted(kControls[i].action);
@@ -1512,6 +2083,300 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             if (listening) ImGui::PopStyleColor(2);
                         }
                         ImGui::EndTable();
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 3) {
+                // ---- SAVE DATA MANAGER ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##SavesCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Save Data Manager",
+                                   "Manage PS4 save slots, create timestamped backups, or import saves.");
+
+                    ImGui::TextDisabled("Active Save Directory (%s):", saves.title_id.c_str());
+                    ImGui::TextWrapped("%s", saves.save_root.string().c_str());
+                    ImGui::Spacing();
+
+                    if (ImGui::Button("Open Save Folder")) {
+                        OpenFolderInExplorer(saves.save_root);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Backup Saves")) {
+                        save_status_err = !saves.BackupNow(save_status);
+                        saves.Refresh(st.user_dir, sfo.title_id);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Import Save Folder...")) {
+                        std::scoped_lock lock(pick.mu);
+                        if (!pick.pending) {
+                            pick.pending = true;
+                            pick.target = 2;
+                            SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, saves.save_root.string().c_str(), false);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Refresh##Saves")) {
+                        saves.Refresh(st.user_dir, sfo.title_id);
+                        save_status = "Save list refreshed.";
+                        save_status_err = false;
+                    }
+
+                    if (!save_status.empty()) {
+                        ImGui::Spacing();
+                        ImGui::TextColored(save_status_err ? ImVec4(0.95f, 0.45f, 0.45f, 1.0f)
+                                                           : ImVec4(0.58f, 0.86f, 0.64f, 1.0f),
+                                           "%s", save_status.c_str());
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.90f, 0.89f, 0.86f, 0.96f), "Detected Save Slots (%zu)", saves.slots.size());
+                    ImGui::Spacing();
+
+                    if (saves.slots.empty()) {
+                        ImGui::TextDisabled("No save slots found yet. Launch the game to create your first save.");
+                    } else if (ImGui::BeginTable("##SaveSlots", 4,
+                                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                                     ImGuiTableFlags_PadOuterX)) {
+                        ImGui::TableSetupColumn("Slot", ImGuiTableColumnFlags_WidthStretch, 0.34f);
+                        ImGui::TableSetupColumn("Files", ImGuiTableColumnFlags_WidthStretch, 0.14f);
+                        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch, 0.20f);
+                        ImGui::TableSetupColumn("Last Modified", ImGuiTableColumnFlags_WidthStretch, 0.32f);
+                        ImGui::TableHeadersRow();
+                        for (const auto& sl : saves.slots) {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(sl.name.c_str());
+                            ImGui::TableSetColumnIndex(1); ImGui::Text("%d", sl.file_count);
+                            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(FormatSize(sl.total_bytes).c_str());
+                            ImGui::TableSetColumnIndex(3); ImGui::TextDisabled("%s", sl.modified.c_str());
+                        }
+                        ImGui::EndTable();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.90f, 0.89f, 0.86f, 0.96f), "Local Backups (%zu)", saves.backups.size());
+                    ImGui::Spacing();
+
+                    bool open_restore_modal = false;
+                    if (saves.backups.empty()) {
+                        ImGui::TextDisabled("No backups yet. Click 'Backup Saves' above to snapshot your progress.");
+                    } else if (ImGui::BeginTable("##SaveBackups", 4,
+                                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                                     ImGuiTableFlags_PadOuterX)) {
+                        ImGui::TableSetupColumn("Backup", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch, 0.18f);
+                        ImGui::TableSetupColumn("Created", ImGuiTableColumnFlags_WidthStretch, 0.22f);
+                        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.16f);
+                        ImGui::TableHeadersRow();
+                        for (size_t i = 0; i < saves.backups.size(); ++i) {
+                            const auto& bk = saves.backups[i];
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(bk.name.c_str());
+                            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(FormatSize(bk.total_bytes).c_str());
+                            ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("%s", bk.modified.c_str());
+                            ImGui::TableSetColumnIndex(3);
+                            std::string btn = "Restore##b" + std::to_string(i);
+                            if (ImGui::SmallButton(btn.c_str())) {
+                                pending_restore_path = bk.path;
+                                pending_restore_name = bk.name;
+                                open_restore_modal = true;
+                            }
+                        }
+                        ImGui::EndTable();
+                    }
+                    if (open_restore_modal) {
+                        ImGui::OpenPopup("Confirm Restore##SaveModal");
+                    }
+
+                    if (ImGui::BeginPopupModal("Confirm Restore##SaveModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                        ImGui::Text("Restore backup '%s'?", pending_restore_name.c_str());
+                        ImGui::TextDisabled("This will overwrite current save slots in %s.", saves.title_id.c_str());
+                        ImGui::Spacing();
+                        if (ImGui::Button("Yes, Restore", ImVec2(120, 0))) {
+                            save_status_err = !saves.RestoreBackup(pending_restore_path, save_status);
+                            saves.Refresh(st.user_dir, sfo.title_id);
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::EndPopup();
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 4) {
+                // ---- TROPHIES VIEWER ----
+                if (!trophies.loaded) trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
+                trophies.EnsureIconsLoaded(renderer);
+
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##TrophyCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Trophies",
+                                   "Local PS4 trophy unlocks & in-game notifications (saved in your user folder).");
+
+                    int total = int(trophies.items.size());
+                    int unlocked_cnt = 0, plat = 0, gold = 0, silv = 0, bron = 0;
+                    for (const auto& t : trophies.items) {
+                        if (t.unlocked) {
+                            ++unlocked_cnt;
+                            if (t.grade == 'P') ++plat;
+                            else if (t.grade == 'G') ++gold;
+                            else if (t.grade == 'S') ++silv;
+                            else if (t.grade == 'B') ++bron;
+                        }
+                    }
+                    const float frac = total > 0 ? float(unlocked_cnt) / float(total) : 0.0f;
+
+                    // Progress header bar
+                    char prog_lbl[128];
+                    std::snprintf(prog_lbl, sizeof(prog_lbl), "%d / %d Unlocked (%.0f%%)  ·  P:%d  G:%d  S:%d  B:%d",
+                                  unlocked_cnt, total, frac * 100.0f, plat, gold, silv, bron);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.82f, 0.25f, 0.24f, 0.95f));
+                    ImGui::ProgressBar(frac, ImVec2(-1.0f, 22.0f), prog_lbl);
+                    ImGui::PopStyleColor();
+                    ImGui::Spacing();
+
+                    // Filter toolbar
+                    const char* flts[] = {"All", "Unlocked", "Locked"};
+                    for (int i = 0; i < 3; ++i) {
+                        if (i > 0) ImGui::SameLine();
+                        bool act = (trophy_filter == i);
+                        if (act) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.22f, 0.22f, 0.80f));
+                        if (ImGui::Button(flts[i], ImVec2(82.0f, 0.0f))) trophy_filter = i;
+                        if (act) ImGui::PopStyleColor();
+                    }
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Show Hidden", &show_hidden_trophies);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Import TROP.XML...")) {
+                        std::scoped_lock lock(pick.mu);
+                        if (!pick.pending) {
+                            pick.pending = true;
+                            pick.target = 3;
+                            static const SDL_DialogFileFilter xml_flt[] = {{"Trophy XML", "xml"}};
+                            SDL_ShowOpenFileDialog(OnFolderPicked, &pick, window, xml_flt, 1,
+                                                   trophies.trophy_folder.string().c_str(), false);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Open Folder##Trophy")) {
+                        OpenFolderInExplorer(trophies.trophy_folder);
+                    }
+
+                    // Optional Trophy Key input when XML names aren't decrypted yet
+                    if (!trophies.xml_decrypted && !trophies.np_comm_id.empty()) {
+                        ImGui::Spacing();
+                        ImGui::SetNextItemWidth(-145.0f);
+                        ImGui::InputTextWithHint("##TKey", "Optional: 32-hex PS4 Trophy Key to decrypt titles & descriptions",
+                                                 trophy_key_buf, sizeof(trophy_key_buf), ImGuiInputTextFlags_Password);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Decrypt Names", ImVec2(135.0f, 0.0f))) {
+                            fs::path sys = fs::path(st.game_dir) / "sce_sys";
+                            int r = bbgpu_trophy_decrypt_now(sys.string().c_str(), st.user_dir, trophy_key_buf);
+                            if (r == 1) {
+                                trophy_status = "Trophy titles & descriptions decrypted.";
+                                trophy_status_err = false;
+                                trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
+                                trophies.EnsureIconsLoaded(renderer);
+                            } else if (r == -3) {
+                                trophy_status = "Key must be 32 hexadecimal characters.";
+                                trophy_status_err = true;
+                            } else {
+                                trophy_status = "Decryption failed (key did not match trophy00.trp).";
+                                trophy_status_err = true;
+                            }
+                        }
+                    }
+                    if (!trophy_status.empty()) {
+                        ImGui::TextColored(trophy_status_err ? ImVec4(0.95f, 0.45f, 0.45f, 1.0f)
+                                                             : ImVec4(0.58f, 0.86f, 0.64f, 1.0f),
+                                           "%s", trophy_status.c_str());
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    // Scrollable trophy list
+                    ImGui::BeginChild("##TrophyScroll", ImVec2(0, 0), false);
+                    if (trophies.items.empty()) {
+                        ImGui::TextDisabled("No trophy00.trp found in the selected game dump folder.");
+                    } else {
+                        for (const auto& t : trophies.items) {
+                            if (trophy_filter == 1 && !t.unlocked) continue;
+                            if (trophy_filter == 2 && t.unlocked) continue;
+
+                            const float row_h = 56.0f;
+                            const float row_w = ImGui::GetContentRegionAvail().x;
+                            ImVec2 rp0 = ImGui::GetCursorScreenPos();
+                            ImVec2 rp1(rp0.x + row_w, rp0.y + row_h);
+                            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+                            ImU32 card_bg = t.unlocked ? IM_COL32(28, 34, 30, 210) : IM_COL32(20, 21, 26, 170);
+                            ImU32 card_bd = t.unlocked ? IM_COL32(110, 200, 128, 85) : IM_COL32(255, 255, 255, 22);
+                            dl->AddRectFilled(rp0, rp1, card_bg, 5.0f);
+                            dl->AddRect(rp0, rp1, card_bd, 5.0f);
+
+                            // Trophy PNG icon (44x44)
+                            ImVec2 ip0(rp0.x + 8.0f, rp0.y + 6.0f);
+                            ImVec2 ip1(ip0.x + 44.0f, ip0.y + 44.0f);
+                            auto tex_it = trophies.textures.find(t.id);
+                            if (tex_it != trophies.textures.end() && tex_it->second.tex) {
+                                ImU32 tint = t.unlocked ? IM_COL32(255, 255, 255, 255) : IM_COL32(145, 145, 150, 175);
+                                dl->AddImageRounded((ImTextureID)(uintptr_t)tex_it->second.tex, ip0, ip1,
+                                                    ImVec2(0, 0), ImVec2(1, 1), tint, 4.0f);
+                            } else {
+                                dl->AddRectFilled(ip0, ip1, IM_COL32(36, 38, 46, 255), 4.0f);
+                            }
+                            dl->AddRect(ip0, ip1, IM_COL32(255, 255, 255, 36), 4.0f);
+
+                            const bool mask = t.hidden && !t.unlocked && !show_hidden_trophies;
+                            const std::string title = mask ? "Hidden Trophy" : t.name;
+                            const std::string desc = mask ? "Unlock this trophy or enable 'Show Hidden' to reveal." : t.detail;
+
+                            const float tx = ip1.x + 12.0f;
+                            dl->AddText(ImVec2(tx, rp0.y + 8.0f),
+                                        t.unlocked ? IM_COL32(246, 246, 242, 255) : IM_COL32(198, 200, 206, 230),
+                                        title.c_str());
+                            dl->AddText(ImVec2(tx, rp0.y + 30.0f), IM_COL32(148, 150, 158, 230), desc.c_str());
+
+                            // Right-aligned grade + status pill
+                            const char* gtxt = (t.grade == 'P') ? "PLATINUM"
+                                             : (t.grade == 'G') ? "GOLD"
+                                             : (t.grade == 'S') ? "SILVER"
+                                             : (t.grade == 'B') ? "BRONZE"
+                                                                : "";
+                            ImU32 gcol = (t.grade == 'P') ? IM_COL32(130, 198, 255, 255)
+                                       : (t.grade == 'G') ? IM_COL32(242, 196, 72, 255)
+                                       : (t.grade == 'S') ? IM_COL32(198, 206, 218, 255)
+                                                          : IM_COL32(212, 146, 98, 255);
+                            if (gtxt[0]) {
+                                ImVec2 gs = ImGui::CalcTextSize(gtxt);
+                                dl->AddText(ImVec2(rp1.x - gs.x - 12.0f, rp0.y + 8.0f), gcol, gtxt);
+                            }
+                            std::string stxt = t.unlocked ? (t.unlocked_at.empty() ? "UNLOCKED" : t.unlocked_at) : "Locked";
+                            ImVec2 ss = ImGui::CalcTextSize(stxt.c_str());
+                            dl->AddText(ImVec2(rp1.x - ss.x - 12.0f, rp0.y + 30.0f),
+                                        t.unlocked ? IM_COL32(124, 214, 144, 255) : IM_COL32(115, 118, 126, 210),
+                                        stxt.c_str());
+
+                            ImGui::Dummy(ImVec2(row_w, row_h + 6.0f));
+                        }
                     }
                     ImGui::EndChild();
                 }
@@ -1619,6 +2484,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         SDL_RenderPresent(renderer);
     }
 
+    trophies.ClearTextures();
     tex_hero.Destroy();
     tex_alt.Destroy();
     tex_icon.Destroy();

@@ -45,6 +45,8 @@ uint64_t runtime_heap_growths() { return 0; }
 // Input prompts and reverse-engineering watches (no pad, no game files here).
 extern "C" {
 int runtime_pad_prompt_device() { return 0; }
+int runtime_pad_get_prompt_mode() { return -1; }
+void runtime_pad_set_prompt_mode(int) {}
 unsigned runtime_pad_prompt_generation() { return 0; }
 int runtime_pad_mouse_look() { return 0; }
 int runtime_pad_prompt(const char*, int, char*, int) { return 0; }

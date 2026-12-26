@@ -80,8 +80,9 @@ bool Aes(bool encrypt, const std::uint8_t* key, const std::uint8_t* iv, const st
     return ok;
 }
 
-// The package's XML (decrypted) and icons into `folder`. True when TROP.XML is there after.
-bool Extract(const fs::path& trp_path, const std::string& np_comm_id, const std::vector<std::uint8_t>& key) {
+// The package's XML (decrypted) and icons into `dst_folder`. True when TROP.XML is there after.
+bool Extract(const fs::path& dst_folder, const fs::path& trp_path, const std::string& np_comm_id,
+             const std::vector<std::uint8_t>& key) {
     const auto trp = ReadFile(trp_path);
     const auto entries = BbTrophy::ReadTrpEntries(trp);
     if (entries.empty()) {
@@ -95,7 +96,7 @@ bool Extract(const fs::path& trp_path, const std::string& np_comm_id, const std:
         return false;
     }
     std::error_code ec;
-    fs::create_directories(folder, ec);
+    fs::create_directories(dst_folder, ec);
     unsigned written = 0;
     for (const auto& e : entries) {
         const std::uint8_t* data = trp.data() + e.offset;
@@ -121,14 +122,36 @@ bool Extract(const fs::path& trp_path, const std::string& np_comm_id, const std:
         } else {
             continue; // signatures and the rest
         }
-        std::ofstream(folder / name, std::ios::binary).write(out.data(), std::streamsize(out.size()));
+        std::ofstream(dst_folder / name, std::ios::binary).write(out.data(), std::streamsize(out.size()));
         ++written;
     }
     std::printf("Trophies: %u files of %s decrypted into %s\n", written, Text(trp_path.filename()).c_str(),
-                Text(folder).c_str());
-    return fs::exists(folder / "TROP.XML");
+                Text(dst_folder).c_str());
+    return fs::exists(dst_folder / "TROP.XML");
 }
 #endif
+
+// Extract unencrypted PNG icons from trophy00.trp (works even without a trophy key).
+void ExtractIconsOnly(const fs::path& dst_folder, const fs::path& trp_path) {
+    if (fs::exists(dst_folder / "TROP000.PNG")) return;
+    const auto trp = ReadFile(trp_path);
+    const auto entries = BbTrophy::ReadTrpEntries(trp);
+    if (entries.empty()) return;
+    std::error_code ec;
+    fs::create_directories(dst_folder, ec);
+    unsigned written = 0;
+    for (const auto& e : entries) {
+        if (!e.name.ends_with(".PNG") || e.size == 0) continue;
+        const fs::path dst = dst_folder / e.name;
+        if (fs::exists(dst, ec)) continue;
+        const char* data = reinterpret_cast<const char*>(trp.data() + e.offset);
+        std::ofstream(dst, std::ios::binary).write(data, std::streamsize(e.size));
+        ++written;
+    }
+    if (written > 0) {
+        std::printf("Trophies: extracted %u icons from %s\n", written, Text(trp_path.filename()).c_str());
+    }
+}
 
 // TROP_XX.XML of the game's language (BB_LANGUAGE, the PS4 numbers the runtime reports: 1 English
 // US, 8 Russian; 0 .. 30), else TROP.XML.
@@ -179,15 +202,21 @@ void SetUp(const char* sce_sys, const char* user_dir) {
         const auto key = TrophyKey();
 #if BB_TROPHY_DECRYPT
         if (key && fs::exists(trp)) {
-            Extract(trp, *np_comm_id, *key);
+            Extract(folder, trp, *np_comm_id, *key);
         }
 #endif
         if (!key) {
+            if (fs::exists(trp)) {
+                ExtractIconsOnly(folder, trp);
+            }
             std::printf("Trophies: no trophy key (BB_TROPHY_KEY in the environment or .env): shown by number\n");
         }
     }
     const auto xml = ReadFile(LanguageFile());
     trophies = BbTrophy::ParseTrophies(std::string_view(reinterpret_cast<const char*>(xml.data()), xml.size()));
+    if (trophies.empty()) {
+        trophies = BbTrophy::FallbackTrophiesFor(np_comm_id.value_or(""));
+    }
     std::printf("Trophies: %s, %zu known, %zu unlocked here (%s)\n", np_comm_id.value_or("no NP ID").c_str(),
                 trophies.size(), unlocked.size(), Text(folder).c_str());
     // BB_TROPHY_TEST=<id>: that trophy's announcement once, nothing recorded (to see the look).
@@ -234,4 +263,41 @@ extern "C" int bbgpu_trophy_unlock(int id) {
         }
     }
     return platinum;
+}
+
+extern "C" void bbgpu_trophy_unlock_state(std::uint32_t* flags, std::uint32_t* count) {
+    std::scoped_lock lock{trophy_mutex};
+    if (flags) {
+        std::memset(flags, 0, 16);
+        for (const int id : unlocked) {
+            if (id >= 0 && id < 128) {
+                flags[id / 32] |= (1u << (id % 32));
+            }
+        }
+    }
+    if (count) {
+        *count = static_cast<std::uint32_t>(trophies.size());
+    }
+}
+
+extern "C" int bbgpu_trophy_decrypt_now(const char* sce_sys, const char* user_dir, const char* key_hex) {
+    std::scoped_lock lock{trophy_mutex};
+    const fs::path sys = sce_sys ? sce_sys : "";
+    const auto np_comm_id = BbTrophy::NpCommId(ReadFile(sys / "npbind.dat"));
+    if (!np_comm_id) return -1;
+    const fs::path target_folder = fs::path(user_dir ? user_dir : "user") / "trophy" / *np_comm_id;
+    fs::path trp = sys / "trophy" / "trophy00.trp";
+    if (!fs::exists(trp)) trp = sys / "trophy00.trp";
+    if (!fs::exists(trp)) return -2;
+    if (!key_hex || !key_hex[0]) {
+        ExtractIconsOnly(target_folder, trp);
+        return 0;
+    }
+#if BB_TROPHY_DECRYPT
+    const auto key = BbTrophy::ParseKey(key_hex);
+    if (!key) return -3;
+    return Extract(target_folder, trp, *np_comm_id, *key) ? 1 : -4;
+#else
+    return -5;
+#endif
 }

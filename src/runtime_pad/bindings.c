@@ -112,6 +112,13 @@ static int motion_enabled = -1;
 static void load_bindings(void) {
     bind_defaults();
     mouse_look=1; mouse_invert_y=0; mouse_invert_x=0; mouse_sensitivity=1.0f; prompt_forced=-1;
+    {
+        const char *env_p=bb_env("BB_BUTTON_PROMPTS_STYLE");
+        if (env_p && *env_p) {
+            prompt_forced=!strncmp(env_p,"playstation",11) ? 0 : !strncmp(env_p,"xbox",4) ? 1 :
+                          !strncmp(env_p,"keyboard",8) ? 2 : -1;
+        }
+    }
     const char *path=bb_env("BB_CONFIG");
     FILE *f=path ? fopen(path,"r") : NULL;
     if (!f) return;

@@ -39,11 +39,12 @@ static ABI int32_t np_poll_done(int32_t req_id, int32_t *result) {
     return 1; /* completed */
 }
 
+extern void bbgpu_trophy_unlock_state(uint32_t *flags, uint32_t *count);
+
 static ABI int32_t trophy_unlock_state(int32_t ctx, int32_t handle, void *flags, uint32_t *count) {
     (void)ctx;
     (void)handle;
-    if (flags) memset(flags, 0, 16);
-    if (count) *count = 0;
+    bbgpu_trophy_unlock_state((uint32_t *)flags, count);
     return 0;
 }
 

@@ -505,6 +505,68 @@ void runtime_restart(void) {
 #endif
 }
 
+static void get_exe_dir(char *out, size_t sz) {
+    out[0] = 0;
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)sz);
+    if (n == 0 || n >= sz) { out[0] = 0; return; }
+#else
+    ssize_t n = readlink("/proc/self/exe", out, sz - 1);
+    if (n <= 0) { out[0] = 0; return; }
+    out[n] = 0;
+#endif
+    char *slash = strrchr(out, '/');
+    char *bslash = strrchr(out, '\\');
+    char *sep = (!slash || (bslash && bslash > slash)) ? bslash : slash;
+    if (sep) *sep = 0; else out[0] = 0;
+}
+
+static void init_launch_paths(GintamaLaunchConfig *lcfg, const char *app0, const char *user_dir) {
+    char exe_dir[1024] = {0};
+    get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    int portable = 0;
+    if (exe_dir[0]) {
+        char probe_script[1200];
+        snprintf(probe_script, sizeof(probe_script), "%s/scripts/prepare.py", exe_dir);
+        if (access(probe_script, F_OK) == 0) portable = 1;
+    }
+
+    const char *env_cfg = bb_env("BB_CONFIG");
+    if (env_cfg && env_cfg[0]) {
+        snprintf(lcfg->config_path, sizeof(lcfg->config_path), "%s", env_cfg);
+    } else if (portable) {
+        snprintf(lcfg->config_path, sizeof(lcfg->config_path), "%s/gintama.ini", exe_dir);
+    } else {
+        snprintf(lcfg->config_path, sizeof(lcfg->config_path), "gintama.ini");
+    }
+
+    if (portable) {
+        snprintf(lcfg->out_dir, sizeof(lcfg->out_dir), "%s/runtime", exe_dir);
+        if (user_dir && user_dir[0])
+            snprintf(lcfg->user_dir, sizeof(lcfg->user_dir), "%s", user_dir);
+        else
+            snprintf(lcfg->user_dir, sizeof(lcfg->user_dir), "%s/user", exe_dir);
+    } else {
+        snprintf(lcfg->out_dir, sizeof(lcfg->out_dir), "out/gintama-run");
+        if (user_dir && user_dir[0])
+            snprintf(lcfg->user_dir, sizeof(lcfg->user_dir), "%s", user_dir);
+        else if (access("out/gintama-user", F_OK) == 0)
+            snprintf(lcfg->user_dir, sizeof(lcfg->user_dir), "out/gintama-user");
+        else
+            snprintf(lcfg->user_dir, sizeof(lcfg->user_dir), "user");
+    }
+
+    if (app0 && app0[0]) {
+        snprintf(lcfg->game_dir, sizeof(lcfg->game_dir), "%s", app0);
+    } else if (exe_dir[0]) {
+        char local_eboot[1200];
+        snprintf(local_eboot, sizeof(local_eboot), "%s/game/eboot.bin", exe_dir);
+        if (access(local_eboot, F_OK) == 0)
+            snprintf(lcfg->game_dir, sizeof(lcfg->game_dir), "%s/game", exe_dir);
+    }
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifndef _WIN32
@@ -551,11 +613,7 @@ int main(int argc, char **argv) {
     }
     static GintamaLaunchConfig lcfg;
     memset(&lcfg, 0, sizeof(lcfg));
-    snprintf(lcfg.config_path, sizeof(lcfg.config_path), "%s",
-             bb_env("BB_CONFIG") && bb_env("BB_CONFIG")[0] ? bb_env("BB_CONFIG") : "gintama.ini");
-    snprintf(lcfg.out_dir, sizeof(lcfg.out_dir), "out/gintama-run");
-    snprintf(lcfg.user_dir, sizeof(lcfg.user_dir), "%s", user_dir ? user_dir : "out/gintama-user");
-    if (app0) snprintf(lcfg.game_dir, sizeof(lcfg.game_dir), "%s", app0);
+    init_launch_paths(&lcfg, app0, user_dir);
     lcfg.win_width = 1280;
     lcfg.win_height = 720;
 
@@ -568,6 +626,8 @@ int main(int argc, char **argv) {
         timeout_seconds = 0;
     } else if (boot_path) {
         gintama_launcher_apply_saved(&lcfg);
+        if (!app0 && lcfg.game_dir[0]) app0 = lcfg.game_dir;
+        if (!user_dir && lcfg.user_dir[0]) user_dir = lcfg.user_dir;
     } else {
         fprintf(stderr, "Usage: %s [boot.bin] [--launcher | --play] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;

@@ -1,0 +1,189 @@
+name: Build & Release (Manual)
+
+# Manual trigger only — never runs automatically on push, PR, or tags.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      publish_release:
+        description: "Create/update GitHub Release and attach archives"
+        required: false
+        default: true
+        type: boolean
+      build_linux:
+        description: "Also build Linux x64 portable archive"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository & submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSYS2 (CLANG64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-glslang
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-vulkan-memory-allocator
+            mingw-w64-clang-x86_64-sdl3
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-fmt
+            mingw-w64-clang-x86_64-zydis
+            mingw-w64-clang-x86_64-tsl-robin-map
+            mingw-w64-clang-x86_64-xxhash
+            mingw-w64-clang-x86_64-openssl
+
+      - name: Apply FSR-Vulkan patches
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          for p in gpu/patches/fsr-vulkan/*.patch; do
+            git -C gpu/third_party/fsr-vulkan apply "$PWD/$p"
+          done
+
+      - name: Configure & Build gintama.exe
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S gpu -B out/win-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DBB_LTO=OFF
+          ninja -C out/win-build gintama
+
+      - name: Package portable Windows ZIP
+        run: |
+          $MsysBin = Join-Path $env:MSYS2_LOCATION "clang64\bin"
+          powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 `
+            -Version "${{ inputs.version }}" `
+            -MsysBin $MsysBin
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gintamarecomp-win64
+          path: out/release/gintamarecomp-win64-${{ inputs.version }}.zip
+
+  build-linux:
+    name: Build Linux x64
+    if: ${{ inputs.build_linux }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository & submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang cmake ninja-build pkg-config git \
+            glslang-tools libvulkan-dev libvulkan-memory-allocator-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libboost-dev libfmt-dev libxxhash-dev libssl-dev \
+            libtsl-robin-map-dev libzydis-dev
+
+      - name: Build SDL3 (if not packaged in apt)
+        run: |
+          if ! pkg-config --exists sdl3; then
+            git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git /tmp/sdl3
+            cmake -S /tmp/sdl3 -B /tmp/sdl3-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/usr/local
+            ninja -C /tmp/sdl3-build
+            sudo ninja -C /tmp/sdl3-build install
+            sudo ldconfig
+          fi
+
+      - name: Build gintama (Linux x64)
+        run: |
+          BB_LTO=OFF bash build.sh
+
+      - name: Package portable Linux tar.gz
+        run: |
+          set -euo pipefail
+          STAGE="out/release/gintamarecomp-linux-x64-${{ inputs.version }}"
+          mkdir -p "$STAGE/gpu" "$STAGE/scripts" "$STAGE/user" "$STAGE/runtime"
+          cp out/gintama "$STAGE/gintama"
+          cp out/gpu/libbbgpu.so "$STAGE/gpu/libbbgpu.so"
+          SDL3_LIBDIR="$(pkg-config --variable=libdir sdl3 2>/dev/null || echo /usr/local/lib)"
+          if ls "$SDL3_LIBDIR"/libSDL3.so* >/dev/null 2>&1; then
+            cp -a "$SDL3_LIBDIR"/libSDL3.so* "$STAGE/gpu/"
+          fi
+          cp run_gintama.sh README.md LICENSE "$STAGE/"
+          sed -i 's/\r$//' "$STAGE/run_gintama.sh"
+          chmod +x "$STAGE/gintama" "$STAGE/run_gintama.sh"
+          for f in prepare.py link_modules.py link_libc.py content_profile.py game_check.py import_scopes.py env_vars.py patches.py mods.py; do
+            [ -f "scripts/$f" ] && cp "scripts/$f" "$STAGE/scripts/"
+          done
+          tar -C out/release -czf "out/release/gintamarecomp-linux-x64-${{ inputs.version }}.tar.gz" "gintamarecomp-linux-x64-${{ inputs.version }}"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gintamarecomp-linux-x64
+          path: out/release/gintamarecomp-linux-x64-${{ inputs.version }}.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: ${{ always() && inputs.publish_release && needs.build-windows.result == 'success' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: gintamarecomp-win64
+          path: release-assets
+
+      - name: Download Linux artifact
+        if: ${{ inputs.build_linux }}
+        uses: actions/download-artifact@v4
+        with:
+          name: gintamarecomp-linux-x64
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.version }}"
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --title "Gintama Rumble Recomp $TAG" \
+              --notes "Portable Windows x64 and Linux x64 builds for Gintama Rumble (CUSA08278 / CUSA08279). Requires your own decrypted PS4 game dump."
+          fi

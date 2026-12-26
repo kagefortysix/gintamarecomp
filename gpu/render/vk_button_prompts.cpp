@@ -77,30 +77,9 @@ void ButtonPrompts::Update() {
         active = false;
         return;
     }
-    // The icons at the game's size for the atlases' cells: means of premultiplied texels.
-    constexpr u32 Small = BbPrompts::GameIconSize, Factor = BbPrompts::IconSize / Small;
-    small.assign(std::size_t(layers) * Small * Small, 0);
-    for (u32 layer = 0; layer < layers; ++layer) {
-        const u32* icon = set.pixels.data() + std::size_t(layer) * BbPrompts::IconSize * BbPrompts::IconSize;
-        for (u32 y = 0; y < Small; ++y) {
-            for (u32 x = 0; x < Small; ++x) {
-                u32 sum[4]{};
-                for (u32 dy = 0; dy < Factor; ++dy) {
-                    for (u32 dx = 0; dx < Factor; ++dx) {
-                        const u32 texel = icon[(y * Factor + dy) * BbPrompts::IconSize + x * Factor + dx];
-                        for (u32 c = 0; c < 4; ++c) {
-                            sum[c] += (texel >> (8 * c)) & 0xff;
-                        }
-                    }
-                }
-                u32 out = 0;
-                for (u32 c = 0; c < 4; ++c) {
-                    out |= (sum[c] + Factor * Factor / 2) / (Factor * Factor) << (8 * c);
-                }
-                small[(std::size_t(layer) * Small + y) * Small + x] = out;
-            }
-        }
-    }
+    // Keep full 128x128 icons on CPU so any atlas cell size (32x32, 33x33, 39x39, 66x66, 91x91)
+    // can be crisply area-resampled on demand without edge bleed.
+    icons_128 = set.pixels;
     const u64 bytes = u64(set.pixels.size()) * sizeof(u32);
     auto& stream = buffer_cache.GetStreamBuffer();
     const u64 offset = stream.Copy(set.pixels.data(), bytes, 16);
@@ -248,21 +227,53 @@ vk::ImageView ButtonPrompts::AtlasView(Runtime& runtime, VideoCore::Image& image
     if (atlas.upload != image.prompt_upload || atlas.generation != generation) {
         atlas.upload = image.prompt_upload;
         atlas.generation = generation;
-        constexpr u32 Small = BbPrompts::GameIconSize;
+        constexpr u32 SrcN = BbPrompts::IconSize;
         std::vector<vk::BufferImageCopy> copies;
         std::vector<u32> pixels;
         for (const auto& cell : cells) {
-            if (!is_drawn(cell) || cell.x + Small > width || cell.y + Small > height) {
+            const u32 cw = cell.w ? cell.w : BbPrompts::GameIconSize;
+            const u32 ch = cell.h ? cell.h : BbPrompts::GameIconSize;
+            if (!is_drawn(cell) || cell.x + cw > width || cell.y + ch > height) {
                 continue;
             }
             copies.push_back(vk::BufferImageCopy{
                 .bufferOffset = pixels.size() * sizeof(u32),
                 .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
                 .imageOffset = {s32(cell.x), s32(cell.y), 0},
-                .imageExtent = {Small, Small, 1},
+                .imageExtent = {cw, ch, 1},
             });
-            const u32* icon = small.data() + std::size_t(cell.icon - 1) * Small * Small;
-            pixels.insert(pixels.end(), icon, icon + Small * Small);
+            const u32* src = icons_128.data() + std::size_t(cell.icon - 1) * SrcN * SrcN;
+            const std::size_t base = pixels.size();
+            pixels.resize(base + std::size_t(cw) * ch, 0u);
+            // Premultiplied box-filter downsample from 128x128 -> cw x ch (crisp, zero dark halos)
+            for (u32 y = 0; y < ch; ++y) {
+                const u32 sy0 = (y * SrcN) / ch;
+                const u32 sy1 = std::max(sy0 + 1u, ((y + 1u) * SrcN) / ch);
+                for (u32 x = 0; x < cw; ++x) {
+                    const u32 sx0 = (x * SrcN) / cw;
+                    const u32 sx1 = std::max(sx0 + 1u, ((x + 1u) * SrcN) / cw);
+                    float sr = 0.0f, sg = 0.0f, sb = 0.0f, sa = 0.0f;
+                    u32 cnt = 0;
+                    for (u32 sy = sy0; sy < sy1 && sy < SrcN; ++sy) {
+                        for (u32 sx = sx0; sx < sx1 && sx < SrcN; ++sx) {
+                            const u32 t = src[sy * SrcN + sx];
+                            const float a = float((t >> 24) & 0xffu) * (1.0f / 255.0f);
+                            sr += float(t & 0xffu) * a;
+                            sg += float((t >> 8) & 0xffu) * a;
+                            sb += float((t >> 16) & 0xffu) * a;
+                            sa += a;
+                            ++cnt;
+                        }
+                    }
+                    if (cnt > 0 && sa > 1e-4f) {
+                        const u32 r = u32(std::clamp(sr / sa + 0.5f, 0.0f, 255.0f));
+                        const u32 g = u32(std::clamp(sg / sa + 0.5f, 0.0f, 255.0f));
+                        const u32 b = u32(std::clamp(sb / sa + 0.5f, 0.0f, 255.0f));
+                        const u32 a = u32(std::clamp((sa / float(cnt)) * 255.0f + 0.5f, 0.0f, 255.0f));
+                        pixels[base + std::size_t(y) * cw + x] = r | (g << 8) | (b << 16) | (a << 24);
+                    }
+                }
+            }
         }
         auto& stream = buffer_cache.GetStreamBuffer();
         const u64 offset = stream.Copy(pixels.data(), pixels.size() * sizeof(u32), 16);
