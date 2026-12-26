@@ -34,7 +34,7 @@ All three Title IDs have been **tested directly on Windows x64** (boot, menus, 3
 | Platform | Status | Notes |
 |---|---|---|
 | **Windows x64** | **Tested & Verified** | Tested on AMD Radeon RX 5700 XT across all 3 Title IDs (`CUSA08201`, `CUSA08278`, `CUSA08279`). |
-| **Linux x64** | **CI Build Only (Untested)** | Compiles and packages cleanly via GitHub Actions (GCC 14), but **not yet tested on real Linux hardware** due to no available Linux test device. Reports & feedback are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
+| **Linux x64** | **Untested (CI Build)** | Compiles and packages cleanly via GitHub Actions (GCC 14), currently untested. Reports & feedback are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
 
 ---
 
