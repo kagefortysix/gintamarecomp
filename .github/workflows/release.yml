@@ -1,5 +1,4 @@
-name: Build & Release (Manual)
-
+name: Build & Release
 # Manual trigger only — never runs automatically on push, PR, or tags.
 on:
   workflow_dispatch:
