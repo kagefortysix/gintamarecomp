@@ -42,6 +42,7 @@ jobs:
           msystem: CLANG64
           update: true
           install: >-
+            git
             mingw-w64-clang-x86_64-clang
             mingw-w64-clang-x86_64-cmake
             mingw-w64-clang-x86_64-ninja
@@ -128,7 +129,7 @@ jobs:
 
       - name: Build gintama (Linux x64)
         run: |
-          BB_LTO=OFF bash build.sh
+          CC=clang CXX=clang++ BB_LTO=OFF bash build.sh
 
       - name: Package portable Linux tar.gz
         run: |
