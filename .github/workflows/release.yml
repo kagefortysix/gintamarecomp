@@ -140,7 +140,7 @@ jobs:
           if ls "$SDL3_LIBDIR"/libSDL3.so* >/dev/null 2>&1; then
             cp -a "$SDL3_LIBDIR"/libSDL3.so* "$STAGE/gpu/"
           fi
-          cp run_gintama.sh README.md LICENSE "$STAGE/"
+          cp run_gintama.sh README.md CREDITS.md NOTICE LICENSE "$STAGE/"
           sed -i 's/\r$//' "$STAGE/run_gintama.sh"
           chmod +x "$STAGE/gintama" "$STAGE/run_gintama.sh"
           for f in prepare.py link_modules.py link_libc.py content_profile.py game_check.py import_scopes.py env_vars.py patches.py mods.py; do

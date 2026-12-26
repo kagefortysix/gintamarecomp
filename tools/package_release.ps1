@@ -43,7 +43,7 @@ foreach ($sf in $ScriptFiles) {
     if (Test-Path $src) { Copy-Item $src (Join-Path $StageDir "scripts\$sf") }
 }
 
-foreach ($doc in @("README.md", "LICENSE")) {
+foreach ($doc in @("README.md", "CREDITS.md", "NOTICE", "LICENSE")) {
     $src = Join-Path $Root $doc
     if (Test-Path $src) { Copy-Item $src (Join-Path $StageDir $doc) }
 }
