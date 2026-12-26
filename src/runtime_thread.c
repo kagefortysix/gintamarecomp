@@ -199,6 +199,10 @@ static ABI int32_t attr_set_stack(ThreadAttr **slot,uint64_t size) {
     if (!a || size<16384) return ERR(22);
     a->stack=size; return 0;
 }
+static ABI int32_t attr_set_stack_addr(ThreadAttr **slot,void *addr,uint64_t size) {
+    (void)addr;
+    return attr_set_stack(slot,size);
+}
 static ABI int32_t attr_get_stack(ThreadAttr **slot,uint64_t *size) {
     ThreadAttr *a=find_attr(slot);
     if (!a || !size) return ERR(22);
@@ -371,6 +375,12 @@ static ABI int32_t thread_rename(GuestThread *t,const char *name) {
     if (t==current) set_host_name(t->name);
     return 0;
 }
+static ABI int32_t thread_get_name(GuestThread *t,char *name) {
+    if (!find_thread(t)) return ERR(3);
+    if (!name) return ERR(22);
+    memcpy(name,t->name,sizeof(t->name));
+    return 0;
+}
 static ABI int32_t thread_equal(GuestThread *a,GuestThread *b) { return a==b; }
 
 /* POSIX (libScePosix) variants return positive errno values. */
@@ -402,24 +412,27 @@ uintptr_t runtime_thread_resolve(const char *name) {
         {"9BcDykPmo1I#p#J",guest_error},
         {"nsYoNRywwNg#p#J",attr_init}, {"62KCwEMmzcM#p#J",attr_destroy},
         {"x1X76arYMxU#p#J",attr_get}, {"8+s5BzZjxSg#p#J",attr_affinity},
-        {"UTXzJbWhhTE#p#J",attr_set_stack}, {"-Wreprtu0Qs#p#J",attr_set_detach},
-        {"4+h9EzwKF4I#p#J",attr_set_policy}, {"DzES9hQF4f4#p#J",attr_set_param},
-        {"3qxgM4ezETA#p#J",attr_set_affinity}, {"eXbUSpEaTsA#p#J",attr_set_inherit},
-        {"JaRMy+QcpeU#p#J",attr_get_detach}, {"-fA+7ZlGDQs#p#J",attr_get_stack},
-        {"FXPWHNk8Of0#p#J",attr_get_param}, {"El+cQ20DynU#p#J",attr_set_guard},
-        {"6UgtwV+0zb4#p#J",thread_create}, {"onNY9Byn-W8#p#J",thread_join},
-        {"4qGrR6eoP9Y#p#J",thread_detach}, {"3kg7rT0NQIs#p#J",thread_exit},
-        {"T72hz6ffq08#p#J",thread_yield}, {"1tKyG7RlMJo#p#J",thread_get_prio},
-        {"W0Hpm2X0uPE#p#J",thread_set_prio}, {"bt3CTBKmGyI#p#J",thread_set_affinity}, {"rcrVFJsQWRY#p#J",thread_get_affinity},
-        {"GBUY7ywdULE#p#J",thread_rename}, {"3PtV6p3QNX4#p#J",thread_equal},
-        {"wtkt-teR1so#I#J",posix_attr_init}, {"zHchY8ft5pk#I#J",posix_attr_destroy},
-        {"E+tyo3lp5Lw#I#J",posix_attr_set_detach}, {"2Q0z6rnBrTE#I#J",posix_attr_set_stack},
-        {"euKRgm0Vn2M#I#J",posix_attr_set_param}, {"OxhIB8LB-PQ#I#J",posix_create},
-        {"Jmi+9w9u0E4#I#J",posix_create_name}, {"h9CcP3J0oVM#I#J",posix_join},
-        {"FJrT5LuUBAU#I#J",thread_exit},
+        {"UTXzJbWhhTE",attr_set_stack}, {"Bvn74vj6oLo",attr_set_stack_addr}, {"-Wreprtu0Qs",attr_set_detach},
+        {"4+h9EzwKF4I",attr_set_policy}, {"DzES9hQF4f4",attr_set_param},
+        {"3qxgM4ezETA",attr_set_affinity}, {"eXbUSpEaTsA",attr_set_inherit},
+        {"JaRMy+QcpeU",attr_get_detach}, {"-fA+7ZlGDQs",attr_get_stack},
+        {"FXPWHNk8Of0",attr_get_param}, {"El+cQ20DynU",attr_set_guard},
+        {"6UgtwV+0zb4",thread_create}, {"onNY9Byn-W8",thread_join},
+        {"4qGrR6eoP9Y",thread_detach}, {"3kg7rT0NQIs",thread_exit},
+        {"T72hz6ffq08",thread_yield}, {"1tKyG7RlMJo",thread_get_prio},
+        {"W0Hpm2X0uPE",thread_set_prio}, {"bt3CTBKmGyI",thread_set_affinity}, {"rcrVFJsQWRY",thread_get_affinity},
+        {"GBUY7ywdULE",thread_rename}, {"How7B8Oet6k",thread_get_name}, {"3PtV6p3QNX4",thread_equal},
+        {"wtkt-teR1so",posix_attr_init}, {"zHchY8ft5pk",posix_attr_destroy},
+        {"E+tyo3lp5Lw",posix_attr_set_detach}, {"2Q0z6rnBrTE",posix_attr_set_stack},
+        {"euKRgm0Vn2M",posix_attr_set_param}, {"OxhIB8LB-PQ",posix_create},
+        {"Jmi+9w9u0E4",posix_create_name}, {"h9CcP3J0oVM",posix_join},
+        {"FJrT5LuUBAU",thread_exit},
     };
-    for (size_t i=0;i<sizeof(table)/sizeof(*table);++i)
-        if (!strcmp(name,table[i].nid)) return (uintptr_t)table[i].fn;
+    for (size_t i=0;i<sizeof(table)/sizeof(*table);++i) {
+        const size_t nlen=strcspn(table[i].nid,"#");
+        const size_t inlen=strcspn(name,"#");
+        if (inlen==nlen && !strncmp(name,table[i].nid,nlen)) return (uintptr_t)table[i].fn;
+    }
     return 0;
 }
 void runtime_thread_report(void) {

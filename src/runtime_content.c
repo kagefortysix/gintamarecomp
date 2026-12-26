@@ -54,6 +54,18 @@ static ABI int32_t module_unload(uint16_t id) {
     if (id==0xb4) { refs=module_refs[id]; if (!refs) initialized=0; }
     return 0;
 }
+static ABI int32_t module_load_internal_arg(uint32_t id,uint64_t args,void *argp,uint32_t flags,int32_t *res) {
+    (void)args; (void)argp; (void)flags;
+    if (res) *res=0;
+    printf("Runtime: internal system module 0x%x loaded (host implementation)\n",id);
+    return 0;
+}
+static ABI int32_t module_load_internal(uint32_t id) {
+    printf("Runtime: internal system module 0x%x loaded (host implementation)\n",id);
+    return 0;
+}
+static ABI int32_t module_unload_internal(uint32_t id) { (void)id; return 0; }
+static ABI int32_t module_loaded_internal(uint32_t id) { (void)id; return 0; }
 static void require_loaded(void) {
     require_provider();
     if (!refs) { fputs("STOP: AppContent called before module load\n",stderr); exit(21); }
@@ -189,6 +201,11 @@ uintptr_t runtime_content_resolve(const char *name) {
     if (runtime_nid_is(name, "g8cM39EUZ6o")) return (uintptr_t)module_load;
     if (runtime_nid_is(name, "fMP5NHUOaMk")) return (uintptr_t)module_loaded;
     if (runtime_nid_is(name, "eR2bZFAAU0Q")) return (uintptr_t)module_unload;
+    if (runtime_nid_is(name, "hHrGoGoNf+s")) return (uintptr_t)module_load_internal_arg;
+    if (runtime_nid_is(name, "39iV5E1HoCk")) return (uintptr_t)module_load_internal;
+    if (runtime_nid_is(name, "ynFKQ5bfGks")) return (uintptr_t)module_loaded_internal;
+    if (runtime_nid_is(name, "vXZhrtJxkGc")) return (uintptr_t)module_unload_internal;
+    if (runtime_nid_is(name, "aKa6YfBKZs4")) return (uintptr_t)module_load_internal_arg;
     if (runtime_nid_is(name, "R9lA82OraNs")) return (uintptr_t)content_init;
     if (runtime_nid_is(name, "99b82IKXpH4")) return (uintptr_t)param_int;
     if (runtime_nid_is(name, "xnd8BJzAxmk")) return (uintptr_t)addon_list;

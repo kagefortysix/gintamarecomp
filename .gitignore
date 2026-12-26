@@ -3,6 +3,7 @@ __pycache__/
 user/
 *.mp4
 bbport.ini
+gintama.ini
 fsr4_shaders/
 pgo/
 *.png

@@ -320,6 +320,149 @@ static ABI int32_t posix_key_create(uint32_t *k,KeyDestructor d) { int32_t r=key
 static ABI int32_t posix_key_delete(uint32_t k) { int32_t r=key_delete(k); return r ? r&0xffff : 0; }
 static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); return r ? r&0xffff : 0; }
 
+/* ---- EventFlags (PS4 SceKernelEventFlag) & Neo mode ---- */
+#define EF_WAIT_AND 0x01u
+#define EF_WAIT_OR  0x02u
+#define EF_CLEAR_ALL 0x10u
+#define EF_CLEAR_PAT 0x20u
+#define EF_MAGIC UINT32_C(0x45564647)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t attr;
+    uint64_t bits;
+    int canceled;
+    int waiters;
+    char name[32];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} GuestEventFlag;
+
+static ABI int32_t kernel_is_neo_mode(void) {
+    const char *v=bb_env("BB_NEO_MODE");
+    return (v && v[0]=='1') ? 1 : 0;
+}
+static ABI int32_t kernel_is_asan_enabled(void) { return 0; }
+static ABI int32_t kernel_internal_mem_seg_info(void *a,void *b) { (void)a; (void)b; return ERR(78); }
+
+static ABI int32_t ef_create(GuestEventFlag **out,const char *name,uint32_t attr,uint64_t init_pattern,const void *param) {
+    (void)param;
+    if (!out) return ERR(22);
+    GuestEventFlag *ef=calloc(1,sizeof(*ef));
+    if (!ef) return ERR(12);
+    ef->magic=EF_MAGIC;
+    ef->attr=attr;
+    ef->bits=init_pattern;
+    if (name) snprintf(ef->name,sizeof(ef->name),"%s",name);
+    pthread_mutex_init(&ef->mu,NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+#ifndef _WIN32
+    pthread_condattr_setclock(&ca,RUNTIME_COND_CLOCK);
+#endif
+    pthread_cond_init(&ef->cv,&ca);
+    pthread_condattr_destroy(&ca);
+    *out=ef;
+    return 0;
+}
+
+static ABI int32_t ef_delete(GuestEventFlag *ef) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    pthread_mutex_lock(&ef->mu);
+    ef->canceled=1;
+    pthread_cond_broadcast(&ef->cv);
+    ef->magic=0;
+    pthread_mutex_unlock(&ef->mu);
+    pthread_cond_destroy(&ef->cv);
+    pthread_mutex_destroy(&ef->mu);
+    free(ef);
+    return 0;
+}
+
+static ABI int32_t ef_set(GuestEventFlag *ef,uint64_t pattern) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    pthread_mutex_lock(&ef->mu);
+    ef->bits|=pattern;
+    pthread_cond_broadcast(&ef->cv);
+    pthread_mutex_unlock(&ef->mu);
+    return 0;
+}
+
+static ABI int32_t ef_clear(GuestEventFlag *ef,uint64_t pattern) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    pthread_mutex_lock(&ef->mu);
+    ef->bits&=pattern;
+    pthread_mutex_unlock(&ef->mu);
+    return 0;
+}
+
+static int ef_matched(uint64_t bits,uint64_t pat,uint32_t mode) {
+    if (mode & EF_WAIT_OR) return (bits & pat)!=0;
+    return (bits & pat)==pat;
+}
+
+static ABI int32_t ef_poll(GuestEventFlag *ef,uint64_t pat,uint32_t mode,uint64_t *result_pat) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    if (!pat) return ERR(22);
+    pthread_mutex_lock(&ef->mu);
+    uint64_t cur=ef->bits;
+    int hit=ef_matched(cur,pat,mode);
+    if (hit) {
+        if (mode & EF_CLEAR_ALL) ef->bits=0;
+        else if (mode & EF_CLEAR_PAT) ef->bits&=~pat;
+    }
+    pthread_mutex_unlock(&ef->mu);
+    if (result_pat) *result_pat=cur;
+    return hit ? 0 : ERR(16); /* EBUSY */
+}
+
+static ABI int32_t ef_wait(GuestEventFlag *ef,uint64_t pat,uint32_t mode,uint64_t *result_pat,uint32_t *timeout_us) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    if (!pat) return ERR(22);
+    struct timespec dl={0};
+    int has_timeout=(timeout_us!=NULL);
+    if (has_timeout) {
+        clock_gettime(RUNTIME_COND_CLOCK,&dl);
+        uint64_t add_ns=(uint64_t)(*timeout_us)*1000ull;
+        dl.tv_sec+=(time_t)(add_ns/1000000000ull);
+        dl.tv_nsec+=(long)(add_ns%1000000000ull);
+        if (dl.tv_nsec>=1000000000l) { dl.tv_sec+=1; dl.tv_nsec-=1000000000l; }
+    }
+    pthread_mutex_lock(&ef->mu);
+    ef->waiters++;
+    int32_t rc=0;
+    while (!ef->canceled && !ef_matched(ef->bits,pat,mode)) {
+        int wr=has_timeout ? pthread_cond_timedwait(&ef->cv,&ef->mu,&dl) : pthread_cond_wait(&ef->cv,&ef->mu);
+        if (wr==ETIMEDOUT) { rc=ERR(60); break; }
+    }
+    uint64_t cur=ef->bits;
+    if (ef->canceled) {
+        rc=ERR(85); /* ECANCELED */
+    } else if (rc==0) {
+        if (mode & EF_CLEAR_ALL) ef->bits=0;
+        else if (mode & EF_CLEAR_PAT) ef->bits&=~pat;
+    }
+    ef->waiters--;
+    if (ef->waiters==0) ef->canceled=0;
+    pthread_mutex_unlock(&ef->mu);
+    if (result_pat) *result_pat=cur;
+    if (timeout_us && rc==ERR(60)) *timeout_us=0;
+    return rc;
+}
+
+static ABI int32_t ef_cancel(GuestEventFlag *ef,uint64_t set_pattern,int32_t *num_waiters) {
+    if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
+    pthread_mutex_lock(&ef->mu);
+    if (num_waiters) *num_waiters=ef->waiters;
+    ef->bits=set_pattern;
+    if (ef->waiters>0) {
+        ef->canceled=1;
+        pthread_cond_broadcast(&ef->cv);
+    }
+    pthread_mutex_unlock(&ef->mu);
+    return 0;
+}
+
 static const RuntimeExport exports[]={
     {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
     {"clock_getres",posix_clock_getres},
@@ -327,7 +470,7 @@ static const RuntimeExport exports[]={
     {"sceKernelGetProcessTimeCounterFrequency",process_time_frequency},
     {"sceKernelReadTsc",read_tsc}, {"sceKernelGetTscFrequency",tsc_frequency},
     {"sceKernelUsleep",kernel_usleep}, {"usleep",posix_usleep}, {"sleep",posix_sleep},
-    {"nanosleep",posix_nanosleep}, {"sceKernelNanosleep",kernel_nanosleep},
+    {"nanosleep",posix_nanosleep}, {"_nanosleep",posix_nanosleep}, {"sceKernelNanosleep",kernel_nanosleep},
     {"sceKernelGettimezone",kernel_gettimezone}, {"gettimeofday",posix_gettimeofday},
     {"sceKernelGettimeofday",kernel_gettimeofday},
     {"time",posix_time},
@@ -344,6 +487,13 @@ static const RuntimeExport exports[]={
     {"scePthreadSetspecific",key_set}, {"scePthreadGetspecific",key_get},
     {"pthread_key_create",posix_key_create}, {"pthread_key_delete",posix_key_delete},
     {"pthread_setspecific",posix_key_set}, {"pthread_getspecific",key_get},
+    {"sceKernelIsNeoMode",kernel_is_neo_mode},
+    {"sceKernelIsAddressSanitizerEnabled",kernel_is_asan_enabled},
+    {"sceKernelInternalMemoryGetModuleSegmentInfo",kernel_internal_mem_seg_info},
+    {"sceKernelCreateEventFlag",ef_create}, {"sceKernelDeleteEventFlag",ef_delete},
+    {"sceKernelSetEventFlag",ef_set}, {"sceKernelClearEventFlag",ef_clear},
+    {"sceKernelWaitEventFlag",ef_wait}, {"sceKernelPollEventFlag",ef_poll},
+    {"sceKernelCancelEventFlag",ef_cancel},
 };
 uintptr_t runtime_kernel_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 

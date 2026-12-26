@@ -514,6 +514,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
+    if (getenv("GINTAMA_TRACE_FILES")) printf("File trace: open(%s) -> fd %d (%lld bytes)\n",guest,fd,(long long)s.st_size);
     if (audio_trace() && strstr(guest,"sound/")) printf("Audio trace: open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
     const char *mod_trace=bb_env("BB_MOD_TRACE"), *mod_root=bb_env("BB_MODS_DIR");
     if (mod_trace && mod_trace[0]=='1' && mod_root) {

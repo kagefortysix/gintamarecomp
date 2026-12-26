@@ -223,7 +223,8 @@ void InstallWrappers(bool counters) {
     static const bool wanted = bb_env_on("BB_HEAP_SITES");
     static bool done = false;
     // Bloodborne's libc.prx (its slots at its link address): other games have none here.
-    if ((!wanted && !counters) || done || !Game::Active()) {
+    const Game::Profile* profile = Game::Active();
+    if ((!wanted && !counters) || done || !profile || std::strcmp(profile->name, "Bloodborne") != 0) {
         return;
     }
     auto* slots = reinterpret_cast<u64*>(LibcBase);

@@ -351,6 +351,10 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
 }
 
 extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
+    const Game::Profile* profile = Game::Active();
+    if (!profile || std::strcmp(profile->name, "Bloodborne") != 0) {
+        return;
+    }
     BbGnmHooks::PatchImage(image, size);
     BbGameMenu::PatchImage(image, size);
     BbFrameRate::PatchImage(image, size);

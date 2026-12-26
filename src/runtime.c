@@ -50,6 +50,17 @@ static ABI void guest_set_heap_api(void **api) {
     application_heap_api=api;
     puts("Runtime: application heap API registered");
 }
+static ABI int32_t guest_heap_trace_info(void *info) {
+    static uint64_t trace_slot_a = 0, trace_slot_b = 0;
+    if (info) {
+        uint32_t *u32 = (uint32_t *)info;
+        uint64_t *u64 = (uint64_t *)info;
+        u32[3] = 0; /* trace_flag = 0 (tracing disabled) */
+        u64[2] = (uintptr_t)&trace_slot_a;
+        u64[3] = (uintptr_t)&trace_slot_b;
+    }
+    return 0;
+}
 void **runtime_application_heap_api(void) { return application_heap_api; }
 void runtime_set_module_tls(uint64_t module, const void *data, uint64_t filesz, uint64_t memsz) {
     if (module<2 || module>=TLS_MODULES) { fputs("STOP: unsupported TLS module id\n",stderr); exit(21); }
@@ -235,6 +246,7 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (runtime_nid_is(name, "vNe1w4diLCs")) return (uintptr_t)guest_tls_get_addr;
     if (runtime_nid_is(name, "959qrazPIrg")) return (uintptr_t)guest_procparam;
     if (runtime_nid_is(name, "p5EcQeEeJAE")) return (uintptr_t)guest_set_heap_api;
+    if (runtime_nid_is(name, "NWtTN10cJzE")) return (uintptr_t)guest_heap_trace_info;
     uintptr_t mutex = runtime_mutex_resolve(name);
     if (mutex) return mutex;
     uintptr_t thread = runtime_thread_resolve(name);
@@ -257,6 +269,10 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (ajm) return ajm;
     uintptr_t audio = runtime_audio_resolve(name);
     if (audio) return audio;
+    uintptr_t ult = runtime_ult_resolve(name);
+    if (ult) return ult;
+    uintptr_t ngs2 = runtime_ngs2_resolve(name);
+    if (ngs2) return ngs2;
     uintptr_t pad = runtime_pad_resolve(name);
     if (pad) return pad;
     uintptr_t rtc = runtime_rtc_resolve(name);
@@ -267,6 +283,8 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (file) return file;
     uintptr_t compat = runtime_compat_resolve(name);
     if (compat) return compat;
+    uintptr_t gstubs = runtime_gintama_stubs_resolve(name);
+    if (gstubs) return gstubs;
     return bbgpu_resolve(name);
 }
 static const struct { const char *nid, *symbol; } import_names[]={

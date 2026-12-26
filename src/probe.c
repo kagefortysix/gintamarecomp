@@ -12,6 +12,7 @@
 #include "runtime.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
+#include "../gpu/shim/gintama_launcher.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -531,29 +532,52 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--meta-reconstruct-test"))
         return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
 #endif
+    int cpu_only = 0, strict_imports = 0, force_launcher = 0, skip_launcher = 0;
+    unsigned timeout_seconds = 10;
+    const char *boot_path = NULL;
+    const char *content_profile = NULL, *app0 = NULL, *user_dir = NULL, *patch_file = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
+        else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
+        else if (!strcmp(argv[i], "--launcher")) force_launcher = 1;
+        else if (!strcmp(argv[i], "--play") || !strcmp(argv[i], "--no-launcher")) skip_launcher = 1;
+        else if (!strcmp(argv[i], "--content-profile") && i + 1 < argc) content_profile = argv[++i];
+        else if (!strcmp(argv[i], "--app0") && i + 1 < argc) app0 = argv[++i];
+        else if (!strcmp(argv[i], "--user") && i + 1 < argc) user_dir = argv[++i];
+        else if (!strcmp(argv[i], "--patches") && i + 1 < argc) patch_file = argv[++i];
+        else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout_seconds = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (argv[i][0] != '-' && !boot_path) boot_path = argv[i];
+        else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
+    }
+    static GintamaLaunchConfig lcfg;
+    memset(&lcfg, 0, sizeof(lcfg));
+    snprintf(lcfg.config_path, sizeof(lcfg.config_path), "%s",
+             bb_env("BB_CONFIG") && bb_env("BB_CONFIG")[0] ? bb_env("BB_CONFIG") : "gintama.ini");
+    snprintf(lcfg.out_dir, sizeof(lcfg.out_dir), "out/gintama-run");
+    snprintf(lcfg.user_dir, sizeof(lcfg.user_dir), "%s", user_dir ? user_dir : "out/gintama-user");
+    if (app0) snprintf(lcfg.game_dir, sizeof(lcfg.game_dir), "%s", app0);
+    lcfg.win_width = 1280;
+    lcfg.win_height = 720;
+
+    if (force_launcher || (!boot_path && !skip_launcher)) {
+        if (!gintama_launcher_run(&lcfg)) return 0;
+        boot_path = lcfg.boot_file;
+        content_profile = lcfg.content_file;
+        app0 = lcfg.game_dir;
+        user_dir = lcfg.user_dir;
+        timeout_seconds = 0;
+    } else if (boot_path) {
+        gintama_launcher_apply_saved(&lcfg);
+    } else {
+        fprintf(stderr, "Usage: %s [boot.bin] [--launcher | --play] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        return 1;
+    }
     print_environment();
     check_cpu();
     /* Before the guest's memory exists: the recorded shader inputs are mapped back at their
      * addresses to translate them again for this build (render/shader_rebuild.h). */
     bbgpu_rebuild_shader_caches();
     runtime_memory_reserve();
-    int cpu_only = 0, strict_imports = 0;
-    unsigned timeout_seconds = 10;
-    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
-        else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
-        else if (!strcmp(argv[i], "--content-profile") && i+1<argc) content_profile=argv[++i];
-        else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
-        else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
-        else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
-        else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
-        else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
-    }
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
-        return 1;
-    }
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];
@@ -594,7 +618,7 @@ int main(int argc, char **argv) {
     sigemptyset(&alarm_action.sa_mask); sigaction(SIGALRM, &alarm_action, NULL);
     alarm(timeout_seconds); /* 0 disables the watchdog */
 #endif
-    FILE *f = fopen(argv[1], "rb");
+    FILE *f = fopen(boot_path, "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
     char magic[8];
     if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
@@ -696,7 +720,7 @@ int main(int argc, char **argv) {
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (!cpu_only) {
-        char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
+        char title[128]="Gintama Rumble", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
@@ -704,7 +728,7 @@ int main(int argc, char **argv) {
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
-        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
+        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,lcfg.win_width,lcfg.win_height};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());

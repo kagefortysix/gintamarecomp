@@ -64,6 +64,13 @@ if(NOT magic_enum_FOUND)
     FetchContent_Declare(magic_enum GIT_REPOSITORY https://github.com/Neargye/magic_enum.git GIT_TAG v0.9.7)
     FetchContent_MakeAvailable(magic_enum)
 endif()
+find_path(XBYAK_INCLUDE_DIR xbyak/xbyak.h)
+if(NOT XBYAK_INCLUDE_DIR)
+    include(FetchContent)
+    FetchContent_Declare(xbyak GIT_REPOSITORY https://github.com/herumi/xbyak.git GIT_TAG v7.07)
+    FetchContent_Populate(xbyak)
+    set(XBYAK_INCLUDE_DIR "${xbyak_SOURCE_DIR}")
+endif()
 find_package(tsl-robin-map REQUIRED)
 find_package(VulkanMemoryAllocator CONFIG QUIET)
 if (NOT TARGET GPUOpen::VulkanMemoryAllocator)
@@ -236,7 +243,9 @@ add_dependencies(bbgpu host_shaders)
 # embedded Cyrillic font (third_party/fonts).
 target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
-    third_party/imgui/backends/imgui_impl_vulkan.cpp)
+    third_party/imgui/backends/imgui_impl_vulkan.cpp
+    third_party/imgui/backends/imgui_impl_sdl3.cpp
+    third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp)
 target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/backends)
 # Dear ImGui stays private to libbbgpu.so. The library is linked into bb-probe, so its exports are
 # in the global symbol scope; a Vulkan layer carrying its own Dear ImGui without -Bsymbolic
@@ -244,13 +253,15 @@ target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/bac
 # with the layer's down-chain physical device handle ("Invalid physicalDevice", abort).
 set_source_files_properties(third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
-    third_party/imgui/backends/imgui_impl_vulkan.cpp PROPERTIES
+    third_party/imgui/backends/imgui_impl_vulkan.cpp
+    third_party/imgui/backends/imgui_impl_sdl3.cpp
+    third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp PROPERTIES
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
 target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
 set_source_files_properties(shim/bbport_overlay.cpp PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
-target_include_directories(bbgpu PRIVATE . shim layer games cp ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
+target_include_directories(bbgpu PRIVATE . shim layer games cp ${SHADER_INCLUDE} ${XBYAK_INCLUDE_DIR} third_party/gcn/include third_party/half/include)
 if (WIN32)
     target_include_directories(bbgpu PUBLIC platform/win32/include)
 endif()
@@ -287,18 +298,18 @@ if (WIN32)
     file(GLOB BB_ATRAC9_SOURCES CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
     add_library(bbatrac9 STATIC ${BB_ATRAC9_SOURCES})
     target_compile_options(bbatrac9 PRIVATE -w)
-    add_executable(bb-probe ../src/probe.c ../src/vulkan_smoke.c ${BB_RUNTIME_SOURCES}
+    add_executable(gintama ../src/probe.c ../src/vulkan_smoke.c ${BB_RUNTIME_SOURCES}
         platform/win32/bb-probe.rc)
-    set_target_properties(bb-probe PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
-    target_include_directories(bb-probe PRIVATE .. ../src)
-    target_compile_options(bb-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
-    target_link_libraries(bb-probe PRIVATE bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm onecore
+    set_target_properties(gintama PROPERTIES C_STANDARD 11 C_EXTENSIONS ON OUTPUT_NAME "gintama")
+    target_include_directories(gintama PRIVATE .. ../src)
+    target_compile_options(gintama PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
+    target_link_libraries(gintama PRIVATE bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm onecore
         ${Vulkan_LIBRARIES})
     # Plain -l names in the packages' CMake files (Zydis: Zycore) are found in the sysroot.
     foreach(root ${CMAKE_FIND_ROOT_PATH})
-        target_link_directories(bb-probe PRIVATE ${root}/lib)
+        target_link_directories(gintama PRIVATE ${root}/lib)
     endforeach()
-    target_link_options(bb-probe PRIVATE -Wl,--disable-high-entropy-va
+    target_link_options(gintama PRIVATE -Wl,--disable-high-entropy-va
         -Wl,--stack,16777216 -Wl,--error-limit=0)
 endif()
 
