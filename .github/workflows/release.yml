@@ -128,6 +128,12 @@ jobs:
             sudo ldconfig
           fi
 
+      - name: Install Vulkan-Headers v1.4.350
+        run: |
+          git clone --depth 1 --branch v1.4.350 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vk-headers
+          cmake -S /tmp/vk-headers -B /tmp/vk-headers-build -DCMAKE_INSTALL_PREFIX=/usr
+          sudo cmake --install /tmp/vk-headers-build
+
       - name: Build gintama (Linux x64)
         run: |
           CC=gcc-14 CXX=g++-14 BB_LTO=OFF bash build.sh
