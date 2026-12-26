@@ -42,23 +42,11 @@ Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble
 
 ---
 
-## Portable Release Usage
+## Quick Start
 
-When running from a packaged release archive (`.zip` on Windows or `.tar.gz` on Linux), all data stays self-contained next to the executable:
-
-```text
-gintamarecomp/
-├── gintama.exe (or gintama)   # Main binary (double-click to open Pre-Launch UI)
-├── gintama.ini                # Saved launcher & runtime settings
-├── scripts/                   # Game preparation scripts (Python 3)
-├── user/                      # Saves, trophies, shader cache, logs
-├── runtime/                   # Prepared boot-linked.bin & content profile
-└── game/                      # (Optional) Place decrypted dump here for auto-detection
-```
-
-1. Extract the archive to any folder.
-2. Double-click `gintama.exe` (Windows) or run `./run_gintama.sh` (Linux).
-3. Point **Game Folder** to your decrypted Gintama Rumble dump (containing `eboot.bin`), or place the dump inside the `game/` subfolder.
+1. Download and extract the release archive for Windows (`.zip`) or Linux (`.tar.gz`).
+2. Run `gintama.exe` (Windows) or `./run_gintama.sh` (Linux) to open the Pre-Launch UI.
+3. Select your decrypted Gintama Rumble dump folder (containing `eboot.bin`) in **Game Folder** and click **Play**.
 
 ---
 

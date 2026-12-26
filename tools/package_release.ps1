@@ -5,7 +5,8 @@
 # (zero user saves, zero shader caches, zero copyrighted game files).
 param(
     [string]$Version = "dev",
-    [string]$MsysBin = "C:\msys64\clang64\bin"
+    [string]$MsysBin = "C:\msys64\clang64\bin",
+    [switch]$SkipPython
 )
 $ErrorActionPreference = "Stop"
 
@@ -48,6 +49,46 @@ foreach ($doc in @("README.md", "CREDITS.md", "NOTICE", "LICENSE")) {
     if (Test-Path $src) { Copy-Item $src (Join-Path $StageDir $doc) }
 }
 
+# Bundle official Windows Embeddable Python so end users need zero Python install
+$BundledPython = $false
+if (-not $SkipPython) {
+    $PyVer = "3.12.10"
+    $PyUrl = "https://www.python.org/ftp/python/$PyVer/python-$PyVer-embed-amd64.zip"
+    $PySha256 = "4ACBED6DD1C744B0376E3B1CF57CE906F9DC9E95E68824584C8099A63025A3C3"
+    $CacheDir = Join-Path $Root "out\cache"
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    $PyZip = Join-Path $CacheDir "python-$PyVer-embed-amd64.zip"
+    $NeedDownload = $true
+    if (Test-Path $PyZip) {
+        $CurHash = (Get-FileHash -Path $PyZip -Algorithm SHA256).Hash
+        if ($CurHash -eq $PySha256) {
+            $NeedDownload = $false
+        } else {
+            Remove-Item -Force $PyZip
+        }
+    }
+    if ($NeedDownload) {
+        Write-Host "Downloading Python $PyVer embeddable package..."
+        Invoke-WebRequest -Uri $PyUrl -OutFile $PyZip -UseBasicParsing
+        $CurHash = (Get-FileHash -Path $PyZip -Algorithm SHA256).Hash
+        if ($CurHash -ne $PySha256) {
+            Remove-Item -Force $PyZip
+            throw "Python embeddable SHA256 mismatch: expected $PySha256, got $CurHash"
+        }
+    }
+    $PyStage = Join-Path $StageDir "python"
+    New-Item -ItemType Directory -Force -Path $PyStage | Out-Null
+    Expand-Archive -Path $PyZip -DestinationPath $PyStage -Force
+    # Allow sibling imports inside ../scripts (prepare.py, game_check.py, import_scopes.py, link_libc.py)
+    Get-ChildItem -Path $PyStage -Filter "python*._pth" | ForEach-Object {
+        $pthText = Get-Content -Path $_.FullName -Raw
+        if ($pthText -notmatch '\.\.\\scripts') {
+            Add-Content -Path $_.FullName -Value "`n..\scripts"
+        }
+    }
+    $BundledPython = $true
+}
+
 # Recursively collect all non-system DLLs needed from $MsysBin
 $Visited = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $Queue = New-Object 'System.Collections.Generic.Queue[string]'
@@ -74,5 +115,5 @@ while ($Queue.Count -gt 0) {
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -CompressionLevel Optimal
 $ZipSizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 Write-Host "Packaged portable release:"
-Write-Host "  Folder: $StageDir ($CopiedDlls DLLs bundled)"
+Write-Host "  Folder: $StageDir ($CopiedDlls DLLs bundled, embeddable Python: $BundledPython)"
 Write-Host "  ZIP:    $ZipPath ($ZipSizeMb MB)"

@@ -45,6 +45,7 @@
 | **wepoll** | https://github.com/piscisaureus/wepoll | BSD-2-Clause | Windows `epoll` compatibility layer (`gpu/bbnet20/third_party/wepoll`). |
 | **Boost** | https://www.boost.org/ | BSL-1.0 | C++ utility headers (`gpu/`). |
 | **OpenSSL** | https://www.openssl.org/ | Apache-2.0 | Cryptographic primitives (including optional user-key TRP decryption). |
+| **Python (Embeddable)** | https://www.python.org/ | PSF-2.0 | Bundled Windows embeddable Python runtime (`python/`) used for first-launch dump preparation (`scripts/prepare.py`). |
 
 ---
 

@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include <SDL3/SDL.h>
@@ -688,7 +690,80 @@ void SDLCALL OnFolderPicked(void* userdata, const char* const* filelist, int fil
     }
 }
 
-std::string QuoteArg(const std::string& s) { return "\"" + s + "\""; }
+#ifdef _WIN32
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::wstring QuoteWinArg(const std::string& raw) {
+    const std::wstring s = Utf8ToWide(raw);
+    if (!s.empty() && s.find_first_of(L" \t\n\v\"") == std::wstring::npos) return s;
+    std::wstring out = L"\"";
+    std::size_t bs = 0;
+    for (wchar_t ch : s) {
+        if (ch == L'\\') {
+            ++bs;
+        } else if (ch == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+            bs = 0;
+        } else {
+            out.append(bs, L'\\');
+            out.push_back(ch);
+            bs = 0;
+        }
+    }
+    out.append(bs * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+bool RunSubprocess(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    std::wstring cmdline;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(L' ');
+        cmdline += QuoteWinArg(args[i]);
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                        &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit_code == 0;
+}
+#else
+bool RunSubprocess(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
 
 bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
     fs::path out_dir = cfg->out_dir[0] ? fs::path(cfg->out_dir) : (ExeDir() / "runtime");
@@ -721,18 +796,21 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
             return false;
         }
 #ifdef _WIN32
-        const std::string py = "python";
+        const fs::path bundled_py = exe_dir / "python" / "python.exe";
+        const std::string py = fs::is_regular_file(bundled_py, ec) ? bundled_py.string() : "python";
 #else
-        const std::string py = "python3";
+        const fs::path bundled_py = exe_dir / "python" / "bin" / "python3";
+        const std::string py = fs::is_regular_file(bundled_py, ec) ? bundled_py.string() : "python3";
 #endif
-        const std::string g = QuoteArg(cfg->game_dir);
-        const std::string o = QuoteArg(out_dir.string());
-        std::string cmd1 = py + " " + QuoteArg((scripts_dir / "prepare.py").string()) + " " + g + " --out " + o;
-        std::string cmd2 = py + " " + QuoteArg((scripts_dir / "link_modules.py").string()) + " " + g + " --out " + o;
-        std::string cmd3 =
-            py + " " + QuoteArg((scripts_dir / "content_profile.py").string()) + " " + g + " --out " + o + " --sku full";
-        if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0 || std::system(cmd3.c_str()) != 0) {
-            status_err = "Failed to prepare PS4 dump (ensure Python 3 is installed & eboot.bin is decrypted).";
+        const std::string g = cfg->game_dir;
+        const std::string o = out_dir.string();
+        const bool ok1 = RunSubprocess({py, "-B", (scripts_dir / "prepare.py").string(), g, "--out", o});
+        const bool ok2 = ok1 && RunSubprocess({py, "-B", (scripts_dir / "link_modules.py").string(), g, "--out", o});
+        const bool ok3 = ok2 && RunSubprocess(
+                                    {py, "-B", (scripts_dir / "content_profile.py").string(), g, "--out", o, "--sku",
+                                     "full"});
+        if (!ok3) {
+            status_err = "Failed to prepare PS4 dump (ensure Python 3 is available & eboot.bin is decrypted).";
             return false;
         }
         std::ofstream mf(marker_path, std::ios::trunc);
