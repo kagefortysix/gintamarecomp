@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 gintamarecomp contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Native cross-platform (Windows + Linux x64) pre-launch configuration UI for Gintama Rumble
-// using SDL3 + SDL_Renderer + Dear ImGui. Supports CUSA08278 (JP) and CUSA08279 (Asia/EN).
+// Authentic PC game launcher UI for Gintama Rumble (CUSA08278 / CUSA08279).
+// Uses SDL3 + SDL_Renderer + Dear ImGui and loads official art dynamically at runtime
+// from the user's own dump (<game_dir>/sce_sys/pic1.png and icon0.png) via FFmpeg.
 #include "gintama_launcher.h"
 
 #include <SDL3/SDL.h>
@@ -9,9 +10,16 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
+}
+
 #include <algorithm>
-#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,13 +27,8 @@
 #include <fstream>
 #include <map>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace fs = std::filesystem;
 
@@ -35,46 +38,140 @@ void SetEnvVar(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
 #else
-    if (value.empty()) {
-        unsetenv(name);
-    } else {
-        setenv(name, value.c_str(), 1);
-    }
+    if (value.empty()) unsetenv(name);
+    else setenv(name, value.c_str(), 1);
 #endif
 }
 
+struct DecodedImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+bool LoadPngRgba(const fs::path& path, DecodedImage& out) {
+    out = {};
+    if (!fs::is_regular_file(path)) return false;
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.string().c_str(), nullptr, nullptr) < 0) return false;
+    bool ok = false;
+    if (avformat_find_stream_info(fmt, nullptr) >= 0) {
+        int sidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (sidx >= 0) {
+            const AVCodecParameters* par = fmt->streams[sidx]->codecpar;
+            const AVCodec* codec = avcodec_find_decoder(par->codec_id);
+            if (codec) {
+                AVCodecContext* ctx = avcodec_alloc_context3(codec);
+                if (ctx && avcodec_parameters_to_context(ctx, par) >= 0 && avcodec_open2(ctx, codec, nullptr) >= 0) {
+                    AVPacket* pkt = av_packet_alloc();
+                    AVFrame* frm = av_frame_alloc();
+                    while (av_read_frame(fmt, pkt) >= 0) {
+                        if (pkt->stream_index == sidx && avcodec_send_packet(ctx, pkt) >= 0) {
+                            if (avcodec_receive_frame(ctx, frm) >= 0) {
+                                SwsContext* sws = sws_getContext(frm->width, frm->height,
+                                                                 static_cast<AVPixelFormat>(frm->format), frm->width,
+                                                                 frm->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
+                                                                 nullptr, nullptr);
+                                if (sws) {
+                                    out.width = frm->width;
+                                    out.height = frm->height;
+                                    out.rgba.resize(size_t(frm->width) * size_t(frm->height) * 4u);
+                                    uint8_t* dst[4] = {out.rgba.data(), nullptr, nullptr, nullptr};
+                                    int linesize[4] = {frm->width * 4, 0, 0, 0};
+                                    sws_scale(sws, frm->data, frm->linesize, 0, frm->height, dst, linesize);
+                                    sws_freeContext(sws);
+                                    ok = true;
+                                }
+                                break;
+                            }
+                        }
+                        av_packet_unref(pkt);
+                    }
+                    av_frame_free(&frm);
+                    av_packet_free(&pkt);
+                }
+                avcodec_free_context(&ctx);
+            }
+        }
+    }
+    avformat_close_input(&fmt);
+    return ok;
+}
+
+struct GfxTex {
+    SDL_Texture* tex = nullptr;
+    int w = 0;
+    int h = 0;
+
+    void Destroy() {
+        if (tex) {
+            SDL_DestroyTexture(tex);
+            tex = nullptr;
+        }
+        w = h = 0;
+    }
+
+    bool LoadFromPng(SDL_Renderer* r, const fs::path& p, DecodedImage* keep_rgba = nullptr) {
+        Destroy();
+        DecodedImage img;
+        if (!LoadPngRgba(p, img)) return false;
+        SDL_Surface* surf = SDL_CreateSurfaceFrom(img.width, img.height, SDL_PIXELFORMAT_RGBA32, img.rgba.data(),
+                                                  img.width * 4);
+        if (!surf) return false;
+        tex = SDL_CreateTextureFromSurface(r, surf);
+        SDL_DestroySurface(surf);
+        if (!tex) return false;
+        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+        w = img.width;
+        h = img.height;
+        if (keep_rgba) *keep_rgba = std::move(img);
+        return true;
+    }
+};
+
+enum BadgeKind {
+    BADGE_NONE,
+    BADGE_CROSS,
+    BADGE_CIRCLE,
+    BADGE_SQUARE,
+    BADGE_TRIANGLE,
+    BADGE_PILL,
+};
+
 struct ControlRow {
     const char* ini_key;
-    const char* label;
+    const char* short_tag;
+    const char* action;
+    BadgeKind badge;
     const char* default_musou;
     const char* default_mouse;
 };
 
 constexpr ControlRow kControls[] = {
-    {"cross", "Cross (X) — Confirm / Jump", "K, Return", "F, Return"},
-    {"circle", "Circle (O) — Cancel / Dash", "L, Space", "Space"},
-    {"square", "Square ([]) — Light Attack", "J", "Tab, R"},
-    {"triangle", "Triangle (/\\) — Heavy Attack", "I", "Q"},
-    {"l1", "L1 — Guard / Lock-On", "U, Left Shift", "E, Mouse X2"},
-    {"r1", "R1 — Awakening / Rumble", "O", "Mouse Left"},
-    {"l2", "L2 — Assist 1", "Q", "Mouse Right"},
-    {"r2", "R2 — Assist 2", "E", "Left Shift+Mouse Left, Mouse X1"},
-    {"l3", "L3 — Left Stick Click", "Left Ctrl", "Left Ctrl"},
-    {"r3", "R3 — Camera Reset / Lock", "C", "C, Mouse Middle"},
-    {"options", "Options — Pause / Menu", "Escape", "Escape"},
-    {"touchpad", "Touchpad — Map / Info", "Tab, G", "G"},
-    {"up", "D-Pad Up", "Up, 1", "Up, 3"},
-    {"down", "D-Pad Down", "Down, 2", "Down, 4"},
-    {"left", "D-Pad Left", "Left, 3", "Left, 1"},
-    {"right", "D-Pad Right", "Right, 4", "Right, 2"},
-    {"move_up", "Move Forward (L-Stick Up)", "W", "W"},
-    {"move_down", "Move Back (L-Stick Down)", "S", "S"},
-    {"move_left", "Move Left (L-Stick Left)", "A", "A"},
-    {"move_right", "Move Right (L-Stick Right)", "D", "D"},
-    {"look_up", "Camera Up (R-Stick Up)", "T", "I"},
-    {"look_down", "Camera Down (R-Stick Down)", "G", "K"},
-    {"look_left", "Camera Left (R-Stick Left)", "F", "J"},
-    {"look_right", "Camera Right (R-Stick Right)", "H", "L"},
+    {"square", "[]", "Light Attack", BADGE_SQUARE, "J", "Tab, R"},
+    {"triangle", "/\\", "Heavy Attack", BADGE_TRIANGLE, "I", "Q"},
+    {"cross", "X", "Confirm / Jump", BADGE_CROSS, "K, Return", "F, Return"},
+    {"circle", "O", "Cancel / Dash", BADGE_CIRCLE, "L, Space", "Space"},
+    {"l1", "L1", "Guard / Lock-On", BADGE_PILL, "U, Left Shift", "E, Mouse X2"},
+    {"r1", "R1", "Awakening / Rumble", BADGE_PILL, "O", "Mouse Left"},
+    {"l2", "L2", "Assist Slot 1", BADGE_PILL, "Q", "Mouse Right"},
+    {"r2", "R2", "Assist Slot 2", BADGE_PILL, "E", "Left Shift+Mouse Left, Mouse X1"},
+    {"l3", "L3", "Left Stick Click", BADGE_PILL, "Left Ctrl", "Left Ctrl"},
+    {"r3", "R3", "Camera Reset / Lock", BADGE_PILL, "C", "C, Mouse Middle"},
+    {"options", "OPT", "Pause / Menu", BADGE_PILL, "Escape", "Escape"},
+    {"touchpad", "PAD", "Map / Status", BADGE_PILL, "Tab, G", "G"},
+    {"move_up", "LS^", "Move Forward", BADGE_NONE, "W", "W"},
+    {"move_down", "LSv", "Move Back", BADGE_NONE, "S", "S"},
+    {"move_left", "LS<", "Move Left", BADGE_NONE, "A", "A"},
+    {"move_right", "LS>", "Move Right", BADGE_NONE, "D", "D"},
+    {"look_up", "RS^", "Camera Up", BADGE_NONE, "T", "I"},
+    {"look_down", "RSv", "Camera Down", BADGE_NONE, "G", "K"},
+    {"look_left", "RS<", "Camera Left", BADGE_NONE, "F", "J"},
+    {"look_right", "RS>", "Camera Right", BADGE_NONE, "H", "L"},
+    {"up", "UP", "D-Pad Up", BADGE_NONE, "Up, 1", "Up, 3"},
+    {"down", "DN", "D-Pad Down", BADGE_NONE, "Down, 2", "Down, 4"},
+    {"left", "LT", "D-Pad Left", BADGE_NONE, "Left, 3", "Left, 1"},
+    {"right", "RT", "D-Pad Right", BADGE_NONE, "Right, 4", "Right, 2"},
 };
 constexpr int kControlCount = int(sizeof(kControls) / sizeof(kControls[0]));
 
@@ -89,7 +186,7 @@ constexpr ResPreset kResPresets[] = {
     {"1440 x 900", 1440, 900},
     {"1600 x 900", 1600, 900},
     {"1920 x 1080 (Full HD)", 1920, 1080},
-    {"2560 x 1440 (2K QHD)", 2560, 1440},
+    {"2560 x 1440 (QHD)", 2560, 1440},
     {"3840 x 2160 (4K UHD)", 3840, 2160},
 };
 constexpr int kResCount = int(sizeof(kResPresets) / sizeof(kResPresets[0]));
@@ -100,16 +197,16 @@ struct LangOption {
 };
 constexpr LangOption kLanguages[] = {
     {1, "English (US)"},
-    {0, "Japanese (日本語)"},
-    {10, "Traditional Chinese (繁體中文)"},
-    {11, "Simplified Chinese (简体中文)"},
-    {9, "Korean (한국어)"},
+    {0, "Japanese"},
+    {10, "Traditional Chinese"},
+    {11, "Simplified Chinese"},
+    {9, "Korean"},
     {18, "English (UK)"},
 };
 constexpr int kLangCount = int(sizeof(kLanguages) / sizeof(kLanguages[0]));
 
 constexpr int kFpsValues[] = {0, 30, 60, 90, 120, 144};
-constexpr const char* kFpsLabels[] = {"Uncapped (0)", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS"};
+constexpr const char* kFpsLabels[] = {"Uncapped", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS"};
 constexpr int kFpsCount = 6;
 
 constexpr int kAnisoValues[] = {1, 2, 4, 8, 16};
@@ -120,7 +217,7 @@ constexpr const char* kLowLatencyValues[] = {"off", "on", "boost"};
 constexpr const char* kLowLatencyLabels[] = {"Off", "On (Anti-Lag / Reflex)", "Boost"};
 
 constexpr const char* kUpscalerValues[] = {"none", "fsr3", "fsr4"};
-constexpr const char* kUpscalerLabels[] = {"None (Native — Recommended)", "FSR 3.1", "FSR 4"};
+constexpr const char* kUpscalerLabels[] = {"Native (None)", "FSR 3.1", "FSR 4"};
 
 struct SfoInfo {
     bool valid = false;
@@ -174,18 +271,18 @@ struct LauncherState {
     char user_name[64] = "Gintoki";
     int language_idx = 0;
 
-    int display_idx = 0; // 0 = Primary (auto), 1..N = specific display
-    int fullscreen = 0;  // 0 = Windowed, 1 = Fullscreen
-    int res_idx = 0;     // 1280x720 default
-    int fps_idx = 2;     // 60 FPS default
-    int aniso_idx = 4;   // 16x
-    int low_latency_idx = 1; // on
-    int upscaler_idx = 0;    // none
-    bool fast_memory = true; // BB_LAYER_MEMORY=0
+    int display_idx = 0;
+    int fullscreen = 0;
+    int res_idx = 0;
+    int fps_idx = 2;
+    int aniso_idx = 4;
+    int low_latency_idx = 1;
+    int upscaler_idx = 0;
+    bool fast_memory = true;
     bool show_fps = false;
 
     bool audio_enabled = true;
-    bool mouse_look = false; // off by default for Musou action games
+    bool mouse_look = false;
     int pad_deadzone = 5;
     bool save_log = false;
     bool skip_cpu_check = false;
@@ -203,7 +300,7 @@ struct LauncherState {
         display_idx = 0;
         fullscreen = 0;
         res_idx = 0;
-        fps_idx = 2; // 60 FPS
+        fps_idx = 2;
         aniso_idx = 4;
         low_latency_idx = 1;
         upscaler_idx = 0;
@@ -214,9 +311,7 @@ struct LauncherState {
         pad_deadzone = 5;
         save_log = false;
         skip_cpu_check = false;
-        for (int i = 0; i < kControlCount; ++i) {
-            key_binds[i] = kControls[i].default_musou;
-        }
+        for (int i = 0; i < kControlCount; ++i) key_binds[i] = kControls[i].default_musou;
     }
 
     void ApplyPreset(bool musou) {
@@ -310,12 +405,8 @@ struct LauncherState {
         f << "low_latency=" << kLowLatencyValues[low_latency_idx] << "\n";
         f << "show_fps=" << (show_fps ? 1 : 0) << "\n";
         f << "mouse_look=" << (mouse_look ? 1 : 0) << "\n";
-        for (int i = 0; i < kControlCount; ++i) {
-            f << "key." << kControls[i].ini_key << "=" << key_binds[i] << "\n";
-        }
-        for (const auto& [k, v] : extra_ini) {
-            f << k << "=" << v << "\n";
-        }
+        for (int i = 0; i < kControlCount; ++i) f << "key." << kControls[i].ini_key << "=" << key_binds[i] << "\n";
+        for (const auto& [k, v] : extra_ini) f << k << "=" << v << "\n";
         return true;
     }
 
@@ -348,7 +439,7 @@ struct FolderPickResult {
     std::mutex mu;
     bool pending = false;
     bool ready = false;
-    int target = 0; // 0 = game_dir, 1 = user_dir
+    int target = 0;
     std::string chosen;
 };
 
@@ -363,9 +454,7 @@ void SDLCALL OnFolderPicked(void* userdata, const char* const* filelist, int fil
     }
 }
 
-std::string QuoteArg(const std::string& s) {
-    return "\"" + s + "\"";
-}
+std::string QuoteArg(const std::string& s) { return "\"" + s + "\""; }
 
 bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
     fs::path out_dir = cfg->out_dir[0] ? fs::path(cfg->out_dir) : fs::path("out/gintama-run");
@@ -385,13 +474,9 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
     const bool need_prepare = (prev_dir != cfg->game_dir) || !fs::is_regular_file(boot_path) ||
                               !fs::is_regular_file(content_path);
     if (need_prepare) {
-        // Locate scripts/ relative to CWD or executable parent
-        fs::path scripts_dir = "scripts";
-        if (!fs::is_directory(scripts_dir)) {
-            scripts_dir = "../../scripts";
-        }
+        fs::path scripts_dir = fs::is_directory("scripts") ? fs::path("scripts") : fs::path("../../scripts");
         if (!fs::is_regular_file(scripts_dir / "prepare.py")) {
-            status_err = "scripts/prepare.py not found (run from workspace root or pre-generate boot-linked.bin).";
+            status_err = "scripts/prepare.py not found.";
             return false;
         }
 #ifdef _WIN32
@@ -403,7 +488,8 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
         const std::string o = QuoteArg(out_dir.string());
         std::string cmd1 = py + " " + QuoteArg((scripts_dir / "prepare.py").string()) + " " + g + " --out " + o;
         std::string cmd2 = py + " " + QuoteArg((scripts_dir / "link_modules.py").string()) + " " + g + " --out " + o;
-        std::string cmd3 = py + " " + QuoteArg((scripts_dir / "content_profile.py").string()) + " " + g + " --out " + o + " --sku full";
+        std::string cmd3 =
+            py + " " + QuoteArg((scripts_dir / "content_profile.py").string()) + " " + g + " --out " + o + " --sku full";
         if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0 || std::system(cmd3.c_str()) != 0) {
             status_err = "Failed to prepare PS4 dump (check eboot.bin & sce_module/libc.prx).";
             return false;
@@ -417,37 +503,6 @@ bool EnsurePrepared(GintamaLaunchConfig* cfg, std::string& status_err) {
     return true;
 }
 
-void ApplyGintamaStyle() {
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 0.0f;
-    style.FrameRounding = 5.0f;
-    style.GrabRounding = 4.0f;
-    style.TabRounding = 5.0f;
-    style.ChildRounding = 6.0f;
-    style.WindowPadding = ImVec2(16.0f, 14.0f);
-    style.FramePadding = ImVec2(10.0f, 6.0f);
-    style.ItemSpacing = ImVec2(10.0f, 8.0f);
-
-    ImVec4* c = style.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.10f, 0.13f, 1.00f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.12f, 0.14f, 0.18f, 1.00f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.16f, 0.19f, 0.25f, 1.00f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.22f, 0.27f, 0.36f, 1.00f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.26f, 0.34f, 0.46f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.19f, 0.35f, 0.56f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.46f, 0.72f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.15f, 0.30f, 0.49f, 1.00f);
-    c[ImGuiCol_Tab] = ImVec4(0.14f, 0.17f, 0.22f, 1.00f);
-    c[ImGuiCol_TabHovered] = ImVec4(0.24f, 0.44f, 0.68f, 1.00f);
-    c[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.39f, 0.62f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.20f, 0.38f, 0.60f, 0.75f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.26f, 0.48f, 0.74f, 0.90f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.45f, 0.80f, 1.00f, 1.00f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.36f, 0.68f, 0.95f, 1.00f);
-    c[ImGuiCol_Border] = ImVec4(0.24f, 0.28f, 0.36f, 0.65f);
-}
-
 std::string MouseButtonName(uint8_t button) {
     switch (button) {
     case SDL_BUTTON_LEFT: return "Mouse Left";
@@ -456,6 +511,173 @@ std::string MouseButtonName(uint8_t button) {
     case SDL_BUTTON_X1: return "Mouse X1";
     case SDL_BUTTON_X2: return "Mouse X2";
     default: return "";
+    }
+}
+
+void ApplyYorozuyaTheme() {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 0.0f;
+    s.ChildRounding = 6.0f;
+    s.FrameRounding = 4.0f;
+    s.PopupRounding = 5.0f;
+    s.ScrollbarRounding = 4.0f;
+    s.GrabRounding = 3.0f;
+    s.WindowBorderSize = 0.0f;
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(0.0f, 0.0f);
+    s.FramePadding = ImVec2(10.0f, 7.0f);
+    s.ItemSpacing = ImVec2(10.0f, 9.0f);
+    s.ScrollbarSize = 10.0f;
+
+    // Gintama sumi-e ink + silver-washi + hanko vermilion palette
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text] = ImVec4(0.94f, 0.93f, 0.90f, 1.00f);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.60f, 0.60f, 0.62f, 1.00f);
+    c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.07f, 0.00f);
+    c[ImGuiCol_ChildBg] = ImVec4(0.08f, 0.08f, 0.09f, 0.84f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.10f, 0.12f, 0.97f);
+    c[ImGuiCol_Border] = ImVec4(0.86f, 0.84f, 0.78f, 0.16f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.13f, 0.13f, 0.15f, 0.92f);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.18f, 0.18f, 0.21f, 0.96f);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.22f, 0.22f, 0.26f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.16f, 0.16f, 0.19f, 0.94f);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.24f, 0.24f, 0.28f, 1.00f);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.13f, 0.13f, 0.15f, 1.00f);
+    c[ImGuiCol_Header] = ImVec4(0.76f, 0.22f, 0.22f, 0.50f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.82f, 0.25f, 0.25f, 0.72f);
+    c[ImGuiCol_HeaderActive] = ImVec4(0.86f, 0.27f, 0.27f, 0.88f);
+    c[ImGuiCol_CheckMark] = ImVec4(0.92f, 0.34f, 0.32f, 1.00f);
+    c[ImGuiCol_SliderGrab] = ImVec4(0.82f, 0.26f, 0.25f, 1.00f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.94f, 0.34f, 0.32f, 1.00f);
+    c[ImGuiCol_Separator] = ImVec4(0.88f, 0.86f, 0.80f, 0.14f);
+}
+
+void DrawBackdrop(ImDrawList* dl, int ww, int wh, const GfxTex& bg, bool dim_for_settings) {
+    const ImVec2 p0{0.0f, 0.0f};
+    const ImVec2 p1{static_cast<float>(ww), static_cast<float>(wh)};
+    if (bg.tex && bg.w > 0 && bg.h > 0) {
+        // Cover-crop artwork cleanly without stretching; keep right-side character art well-framed
+        float win_ar = float(ww) / std::max(1.0f, float(wh));
+        float img_ar = float(bg.w) / float(bg.h);
+        ImVec2 uv0(0, 0), uv1(1, 1);
+        if (win_ar > img_ar) {
+            float h_frac = img_ar / win_ar;
+            uv0.y = (1.0f - h_frac) * 0.25f;
+            uv1.y = uv0.y + h_frac;
+        } else {
+            float w_frac = win_ar / img_ar;
+            // Bias slightly toward the right so Gintoki in pic0.png stays centered on the hero stage
+            uv0.x = (1.0f - w_frac) * (dim_for_settings ? 0.5f : 0.72f);
+            uv1.x = uv0.x + w_frac;
+        }
+        dl->AddImage((ImTextureID)(uintptr_t)bg.tex, p0, p1, uv0, uv1, IM_COL32(255, 255, 255, 255));
+        if (dim_for_settings) {
+            // Calm dark sumi-e veil behind settings forms for effortless legibility
+            dl->AddRectFilled(p0, p1, IM_COL32(10, 11, 14, 198));
+        } else {
+            // Home view: let Gintoki & sumi-e art shine cleanly on the right; fade only left edge & bottom strip
+            dl->AddRectFilledMultiColor(p0, p1,
+                                        IM_COL32(10, 11, 14, 160), IM_COL32(10, 11, 14, 12),
+                                        IM_COL32(10, 11, 14, 85),  IM_COL32(10, 11, 14, 185));
+            dl->AddRectFilledMultiColor(ImVec2(0.0f, float(wh) * 0.54f), p1,
+                                        IM_COL32(8, 9, 12, 0),   IM_COL32(8, 9, 12, 0),
+                                        IM_COL32(8, 9, 12, 228), IM_COL32(8, 9, 12, 238));
+        }
+    } else {
+        dl->AddRectFilledMultiColor(p0, p1,
+                                    IM_COL32(20, 22, 27, 255), IM_COL32(14, 15, 19, 255),
+                                    IM_COL32(10, 11, 14, 255), IM_COL32(16, 17, 22, 255));
+    }
+    // Thin vermilion hairline across the top edge
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(float(ww), 2.5f), IM_COL32(201, 56, 56, 255));
+}
+
+bool DrawSidebarNavItem(const char* label, bool active) {
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float h = 38.0f;
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImVec2 p1(p0.x + w, p0.y + h);
+
+    bool clicked = ImGui::InvisibleButton(label, ImVec2(w, h));
+    bool hovered = ImGui::IsItemHovered();
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (active) {
+        dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 22), 4.0f);
+        // Crisp 3px vermilion hanko accent bar on the left
+        dl->AddRectFilled(ImVec2(p0.x, p0.y + 6.0f), ImVec2(p0.x + 3.5f, p1.y - 6.0f),
+                          IM_COL32(214, 62, 60, 255), 2.0f);
+    } else if (hovered) {
+        dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 11), 4.0f);
+    }
+
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    ImU32 tcol = active ? IM_COL32(248, 246, 242, 255)
+                        : (hovered ? IM_COL32(228, 226, 222, 255) : IM_COL32(172, 173, 179, 255));
+    dl->AddText(ImVec2(p0.x + 16.0f, p0.y + (h - ts.y) * 0.5f), tcol, label);
+    return clicked;
+}
+
+void DrawButtonBadge(BadgeKind kind, const char* tag) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 cur = ImGui::GetCursorScreenPos();
+    const float h = ImGui::GetFrameHeight();
+    const float cy = cur.y + h * 0.5f;
+
+    if (kind == BADGE_CROSS || kind == BADGE_CIRCLE || kind == BADGE_SQUARE || kind == BADGE_TRIANGLE) {
+        const float r = 10.5f;
+        const ImVec2 center(cur.x + r + 2.0f, cy);
+        dl->AddCircleFilled(center, r, IM_COL32(26, 27, 32, 240), 24);
+        dl->AddCircle(center, r, IM_COL32(255, 255, 255, 45), 24, 1.2f);
+        if (kind == BADGE_CROSS) {
+            ImU32 col = IM_COL32(106, 176, 245, 255);
+            dl->AddLine(ImVec2(center.x - 4.5f, center.y - 4.5f), ImVec2(center.x + 4.5f, center.y + 4.5f), col, 2.0f);
+            dl->AddLine(ImVec2(center.x + 4.5f, center.y - 4.5f), ImVec2(center.x - 4.5f, center.y + 4.5f), col, 2.0f);
+        } else if (kind == BADGE_CIRCLE) {
+            dl->AddCircle(center, 5.2f, IM_COL32(238, 98, 92, 255), 20, 2.0f);
+        } else if (kind == BADGE_SQUARE) {
+            dl->AddRect(ImVec2(center.x - 4.8f, center.y - 4.8f), ImVec2(center.x + 4.8f, center.y + 4.8f),
+                        IM_COL32(235, 130, 200, 255), 0.0f, 0, 2.0f);
+        } else if (kind == BADGE_TRIANGLE) {
+            dl->AddTriangle(ImVec2(center.x, center.y - 5.5f), ImVec2(center.x + 5.5f, center.y + 4.2f),
+                            ImVec2(center.x - 5.5f, center.y + 4.2f), IM_COL32(95, 212, 148, 255), 2.0f);
+        }
+        ImGui::Dummy(ImVec2(32.0f, h));
+    } else {
+        const ImVec2 sz(30.0f, 20.0f);
+        const ImVec2 p0(cur.x, cy - sz.y * 0.5f);
+        const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+        ImU32 bg = (kind == BADGE_PILL) ? IM_COL32(42, 44, 52, 240) : IM_COL32(30, 31, 37, 210);
+        dl->AddRectFilled(p0, p1, bg, 4.0f);
+        dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 40), 4.0f);
+        ImVec2 ts = ImGui::CalcTextSize(tag);
+        dl->AddText(ImVec2(p0.x + (sz.x - ts.x) * 0.5f, p0.y + (sz.y - ts.y) * 0.5f),
+                    IM_COL32(228, 226, 220, 240), tag);
+        ImGui::Dummy(ImVec2(32.0f, h));
+    }
+}
+
+void SectionHeading(ImFont* font_sub, const char* title, const char* subtitle) {
+    if (font_sub) ImGui::PushFont(font_sub);
+    ImGui::TextColored(ImVec4(0.96f, 0.95f, 0.92f, 1.0f), "%s", title);
+    if (font_sub) ImGui::PopFont();
+    if (subtitle && subtitle[0]) {
+        ImGui::TextColored(ImVec4(0.65f, 0.65f, 0.68f, 1.0f), "%s", subtitle);
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+}
+
+void FormRowLabel(const char* label, const char* hint = nullptr) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (hint && hint[0]) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.56f, 0.57f, 0.60f, 1.0f));
+        ImGui::TextWrapped("%s", hint);
+        ImGui::PopStyleColor();
     }
 }
 
@@ -474,18 +696,15 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
 
     LauncherState st;
     st.LoadDefaults(cfg);
-    if (cfg->config_path[0]) {
-        st.LoadIni(cfg->config_path);
-    }
+    if (cfg->config_path[0]) st.LoadIni(cfg->config_path);
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "Launcher: SDL_Init failed: %s\n", SDL_GetError());
         return 0;
     }
 
-    // Enumerate displays for the Graphics dropdown
     std::vector<std::string> display_labels;
-    display_labels.push_back("Primary Display (Auto)");
+    display_labels.push_back("Primary Monitor (Auto)");
     int disp_count = 0;
     if (SDL_DisplayID* ids = SDL_GetDisplays(&disp_count)) {
         for (int i = 0; i < disp_count; ++i) {
@@ -500,16 +719,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     }
     if (st.display_idx >= int(display_labels.size())) st.display_idx = 0;
 
-    SDL_Window* window = SDL_CreateWindow("Gintama Rumble — PC Launcher & Settings", 860, 600,
+    SDL_Window* window = SDL_CreateWindow("Gintama Rumble", 980, 620,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
-        std::fprintf(stderr, "Launcher: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 0;
     }
+    SDL_SetWindowMinimumSize(window, 840, 540);
+
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
-        std::fprintf(stderr, "Launcher: SDL_CreateRenderer failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 0;
@@ -521,19 +740,68 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ApplyGintamaStyle();
+    ApplyYorozuyaTheme();
 
-#ifdef BB_FONT_PATH
-    if (fs::is_regular_file(BB_FONT_PATH)) {
-        io.Fonts->AddFontFromFileTTF(BB_FONT_PATH, 16.0f);
-    }
+    ImFont* font_body = nullptr;
+    ImFont* font_sub = nullptr;
+    ImFont* font_title = nullptr;
+    {
+        std::string regular_font;
+        std::string bold_font;
+#ifdef _WIN32
+        if (fs::is_regular_file("C:/Windows/Fonts/segoeui.ttf")) regular_font = "C:/Windows/Fonts/segoeui.ttf";
+        if (fs::is_regular_file("C:/Windows/Fonts/seguisb.ttf")) bold_font = "C:/Windows/Fonts/seguisb.ttf";
+        else if (fs::is_regular_file("C:/Windows/Fonts/segoeuib.ttf")) bold_font = "C:/Windows/Fonts/segoeuib.ttf";
 #endif
+#ifdef BB_FONT_PATH
+        if (regular_font.empty() && fs::is_regular_file(BB_FONT_PATH)) regular_font = BB_FONT_PATH;
+#endif
+        if (bold_font.empty()) bold_font = regular_font;
+        if (!regular_font.empty()) {
+            font_body = io.Fonts->AddFontFromFileTTF(regular_font.c_str(), 16.0f);
+            font_sub = io.Fonts->AddFontFromFileTTF(bold_font.c_str(), 19.0f);
+            font_title = io.Fonts->AddFontFromFileTTF(bold_font.c_str(), 34.0f);
+        }
+    }
+    (void)font_body;
 
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
+    GfxTex tex_hero, tex_alt, tex_icon;
+    std::string loaded_art_dir;
+    auto ReloadArtwork = [&](const std::string& gdir) {
+        if (gdir == loaded_art_dir) return;
+        loaded_art_dir = gdir;
+        tex_hero.Destroy();
+        tex_alt.Destroy();
+        tex_icon.Destroy();
+        if (gdir.empty()) return;
+        fs::path sys = fs::path(gdir) / "sce_sys";
+        // pic0.png is Bandai Namco's official Gintoki sumi-e key art (clean dark left negative space!)
+        if (!tex_hero.LoadFromPng(renderer, sys / "pic0.png")) {
+            tex_hero.LoadFromPng(renderer, sys / "pic1.png");
+        }
+        // pic1.png is the dramatic Gintoki vs Takasugi art used subtly behind Settings pages
+        if (!tex_alt.LoadFromPng(renderer, sys / "pic1.png")) {
+            tex_alt.LoadFromPng(renderer, sys / "pic0.png");
+        }
+        DecodedImage icon_rgba;
+        if (tex_icon.LoadFromPng(renderer, sys / "icon0.png", &icon_rgba) && !icon_rgba.rgba.empty()) {
+            SDL_Surface* ico = SDL_CreateSurfaceFrom(icon_rgba.width, icon_rgba.height, SDL_PIXELFORMAT_RGBA32,
+                                                     icon_rgba.rgba.data(), icon_rgba.width * 4);
+            if (ico) {
+                SDL_SetWindowIcon(window, ico);
+                SDL_DestroySurface(ico);
+            }
+        }
+    };
+
     SfoInfo sfo = InspectGameDir(st.game_dir);
+    ReloadArtwork(st.game_dir);
+
     FolderPickResult pick;
+    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=System
     int rebind_index = -1;
     std::string status_msg;
     bool status_is_error = false;
@@ -541,13 +809,13 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     bool running = true;
 
     while (running) {
-        // Apply folder picker result if ready
         {
             std::scoped_lock lock(pick.mu);
             if (pick.ready) {
                 if (pick.target == 0) {
                     std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", pick.chosen.c_str());
                     sfo = InspectGameDir(st.game_dir);
+                    ReloadArtwork(st.game_dir);
                 } else {
                     std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", pick.chosen.c_str());
                 }
@@ -561,7 +829,6 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 running = false;
                 break;
             }
-            // Capture live key/mouse rebind before ImGui consumes it
             if (rebind_index >= 0) {
                 if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                     if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
@@ -604,267 +871,470 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         SDL_GetWindowSize(window, &ww, &wh);
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ImVec2(float(ww), float(wh)));
-        ImGui::Begin("##GintamaLauncher", nullptr,
+        ImGui::Begin("##Root", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        // Header
-        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.00f, 1.00f), "GINTAMA RUMBLE — PC x64 Native Runtime");
-        ImGui::SameLine();
-        ImGui::TextDisabled("  (Supports CUSA08278 JP & CUSA08279 Asia/EN)");
-        ImGui::Separator();
+        ImDrawList* bg_dl = ImGui::GetWindowDrawList();
+        const GfxTex& active_bg = (page == 0) ? tex_hero : (tex_alt.tex ? tex_alt : tex_hero);
+        DrawBackdrop(bg_dl, ww, wh, active_bg, page != 0);
 
-        // Main content area leaving room for footer
-        const float footer_h = 56.0f;
-        ImGui::BeginChild("##TabsArea", ImVec2(0, -footer_h), false);
-        if (ImGui::BeginTabBar("##MainTabs")) {
-            // ================= TAB 1: GAME =================
-            if (ImGui::BeginTabItem("  Game  ")) {
-                ImGui::Spacing();
-                ImGui::Text("PS4 Game Dump Folder (contains eboot.bin & sce_sys/param.sfo):");
-                ImGui::SetNextItemWidth(-115.0f);
-                if (ImGui::InputText("##GameDir", st.game_dir, sizeof(st.game_dir))) {
-                    sfo = InspectGameDir(st.game_dir);
+        const float sidebar_w = 244.0f;
+
+        // ==================== LEFT SIDEBAR ====================
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.048f, 0.058f, 0.92f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 22.0f));
+        ImGui::BeginChild("##Sidebar", ImVec2(sidebar_w, float(wh)),
+                          ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+        {
+            // Square 1:1 game emblem (preserves the original calligraphy aspect ratio cleanly)
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const float art_sz = std::min(144.0f, avail_w);
+            const float art_off_x = (avail_w - art_sz) * 0.5f;
+            if (tex_icon.tex) {
+                ImVec2 cur = ImGui::GetCursorScreenPos();
+                ImVec2 p0(cur.x + art_off_x, cur.y);
+                ImVec2 p1(p0.x + art_sz, p0.y + art_sz);
+                ImGui::GetWindowDrawList()->AddImageRounded(
+                    (ImTextureID)(uintptr_t)tex_icon.tex, p0, p1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                    IM_COL32(255, 255, 255, 255), 8.0f);
+                ImGui::GetWindowDrawList()->AddRect(p0, p1, IM_COL32(255, 255, 255, 42), 8.0f, 0, 1.0f);
+                ImGui::Dummy(ImVec2(avail_w, art_sz + 8.0f));
+            } else {
+                ImVec2 cur = ImGui::GetCursorScreenPos();
+                ImVec2 p0(cur.x, cur.y);
+                ImVec2 p1(p0.x + avail_w, p0.y + 72.0f);
+                ImGui::GetWindowDrawList()->AddRectFilled(p0, p1, IM_COL32(28, 29, 35, 255), 6.0f);
+                ImGui::GetWindowDrawList()->AddRect(p0, p1, IM_COL32(201, 56, 56, 180), 6.0f);
+                ImGui::Dummy(ImVec2(avail_w, 78.0f));
+            }
+
+            // Centered concise build/region badge right under the cover emblem
+            std::string meta;
+            ImVec4 meta_col;
+            if (sfo.eboot_found && sfo.supported) {
+                const char* reg = (sfo.title_id == "CUSA08278") ? "JP" : "ASIA";
+                meta = sfo.title_id + "  ·  " + reg + "  ·  v" + sfo.app_ver;
+                meta_col = ImVec4(0.68f, 0.86f, 0.72f, 0.95f);
+            } else if (sfo.eboot_found) {
+                meta = (sfo.title_id.empty() ? "Unknown" : sfo.title_id) + " (Unverified)";
+                meta_col = ImVec4(0.95f, 0.76f, 0.35f, 1.0f);
+            } else {
+                meta = "No game dump selected";
+                meta_col = ImVec4(0.95f, 0.44f, 0.44f, 1.0f);
+            }
+            float mw = ImGui::CalcTextSize(meta.c_str()).x;
+            if (mw < avail_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail_w - mw) * 0.5f);
+            ImGui::TextColored(meta_col, "%s", meta.c_str());
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // Bespoke left-accent navigation list
+            const char* nav_labels[] = {"Home", "Display", "Controls", "System"};
+            for (int i = 0; i < 4; ++i) {
+                if (DrawSidebarNavItem(nav_labels[i], page == i)) {
+                    page = i;
+                    rebind_index = -1;
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("Browse...##Game", ImVec2(105, 0))) {
-                    std::scoped_lock lock(pick.mu);
-                    if (!pick.pending) {
-                        pick.pending = true;
-                        pick.target = 0;
-                        SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.game_dir, false);
-                    }
-                }
+            }
 
-                // Live Title ID status badge
-                if (sfo.eboot_found && sfo.supported) {
-                    const char* region = (sfo.title_id == "CUSA08278") ? "Japan" : "Asia / English";
-                    ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.50f, 1.0f),
-                                       "Detected: %s [%s — %s, v%s] (Ready)", sfo.title.c_str(),
-                                       sfo.title_id.c_str(), region, sfo.app_ver.c_str());
-                } else if (sfo.eboot_found) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.30f, 1.0f),
-                                       "Warning: Found eboot.bin (%s), expected CUSA08278 or CUSA08279.",
-                                       sfo.title_id.empty() ? "unknown ID" : sfo.title_id.c_str());
+            // Bottom pinned actions in sidebar
+            const float bottom_block = 92.0f;
+            float avail_y = ImGui::GetContentRegionAvail().y;
+            if (avail_y > bottom_block) ImGui::Dummy(ImVec2(0, avail_y - bottom_block));
+
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.79f, 0.21f, 0.20f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.89f, 0.26f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.16f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.62f, 0.58f, 0.35f));
+            ImGui::BeginDisabled(!sfo.eboot_found);
+            if (font_sub) ImGui::PushFont(font_sub);
+            if (ImGui::Button("PLAY", ImVec2(-1.0f, 44.0f))) {
+                st.SaveIni(cfg->config_path[0] ? cfg->config_path : "gintama.ini");
+                st.ApplyToEnvAndConfig(cfg);
+                std::string err;
+                if (EnsurePrepared(cfg, err)) {
+                    launch_play = true;
+                    running = false;
                 } else {
-                    ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f),
-                                       "eboot.bin not found in this folder. Please select your decrypted dump.");
+                    status_msg = err;
+                    status_is_error = true;
                 }
-
-                ImGui::Spacing();
-                ImGui::Text("Saves & Shader Cache Folder:");
-                ImGui::SetNextItemWidth(-115.0f);
-                ImGui::InputText("##UserDir", st.user_dir, sizeof(st.user_dir));
-                ImGui::SameLine();
-                if (ImGui::Button("Browse...##User", ImVec2(105, 0))) {
-                    std::scoped_lock lock(pick.mu);
-                    if (!pick.pending) {
-                        pick.pending = true;
-                        pick.target = 1;
-                        SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.user_dir, false);
-                    }
-                }
-
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::Spacing();
-
-                ImGui::SetNextItemWidth(280.0f);
-                if (ImGui::BeginCombo("Console Language", kLanguages[st.language_idx].label)) {
-                    for (int i = 0; i < kLangCount; ++i) {
-                        if (ImGui::Selectable(kLanguages[i].label, i == st.language_idx)) st.language_idx = i;
-                    }
-                    ImGui::EndCombo();
-                }
-
-                ImGui::SetNextItemWidth(280.0f);
-                ImGui::InputText("Player Name", st.user_name, sizeof(st.user_name));
-
-                ImGui::Spacing();
-                ImGui::TextDisabled("Tip: Press [Insert] or hold [L3+R3] in-game to open the live overlay menu.");
-                ImGui::EndTabItem();
             }
+            if (font_sub) ImGui::PopFont();
+            ImGui::EndDisabled();
+            ImGui::PopStyleColor(4);
 
-            // ================= TAB 2: GRAPHICS =================
-            if (ImGui::BeginTabItem("  Graphics  ")) {
-                ImGui::Spacing();
-                ImGui::SetNextItemWidth(380.0f);
-                if (ImGui::BeginCombo("Monitor / Display", display_labels[st.display_idx].c_str())) {
-                    for (int i = 0; i < int(display_labels.size()); ++i) {
-                        if (ImGui::Selectable(display_labels[i].c_str(), i == st.display_idx)) st.display_idx = i;
-                    }
-                    ImGui::EndCombo();
-                }
-
-                ImGui::SetNextItemWidth(280.0f);
-                const char* win_modes[] = {"Windowed", "Borderless Fullscreen"};
-                ImGui::Combo("Window Mode", &st.fullscreen, win_modes, 2);
-
-                ImGui::SetNextItemWidth(280.0f);
-                if (ImGui::BeginCombo("Window Resolution", kResPresets[st.res_idx].label)) {
-                    for (int i = 0; i < kResCount; ++i) {
-                        if (ImGui::Selectable(kResPresets[i].label, i == st.res_idx)) st.res_idx = i;
-                    }
-                    ImGui::EndCombo();
-                }
-
-                ImGui::SetNextItemWidth(280.0f);
-                ImGui::Combo("FPS Limit", &st.fps_idx, kFpsLabels, kFpsCount);
-
-                ImGui::SetNextItemWidth(280.0f);
-                ImGui::Combo("Anisotropic Filtering", &st.aniso_idx, kAnisoLabels, kAnisoCount);
-
-                ImGui::SetNextItemWidth(280.0f);
-                ImGui::Combo("Low Latency", &st.low_latency_idx, kLowLatencyLabels, 3);
-
-                ImGui::SetNextItemWidth(280.0f);
-                ImGui::Combo("Upscaler", &st.upscaler_idx, kUpscalerLabels, 3);
-
-                ImGui::Spacing();
-                ImGui::Checkbox("Fast Boot & Direct Memory Chunking (BB_LAYER_MEMORY=0, Recommended)", &st.fast_memory);
-                ImGui::Checkbox("Show FPS Counter Overlay", &st.show_fps);
-
-                ImGui::EndTabItem();
-            }
-
-            // ================= TAB 3: CONTROLS =================
-            if (ImGui::BeginTabItem("  Controls  ")) {
-                ImGui::Spacing();
-                if (ImGui::Button("Preset: Gintama Musou (WASD + J/K/L/I)")) st.ApplyPreset(true);
-                ImGui::SameLine();
-                if (ImGui::Button("Preset: Mouse + WASD")) st.ApplyPreset(false);
-                ImGui::SameLine();
-                ImGui::Checkbox("Mouse Look", &st.mouse_look);
-
-                ImGui::SetNextItemWidth(220.0f);
-                ImGui::SliderInt("Gamepad Stick Deadzone", &st.pad_deadzone, 0, 35);
-
-                // Show connected gamepads
-                int gp_count = 0;
-                if (SDL_JoystickID* jids = SDL_GetGamepads(&gp_count)) {
-                    if (gp_count > 0) {
-                        ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.55f, 1.0f), "Connected Gamepad(s): %d (%s)", gp_count,
-                                           SDL_GetGamepadNameForID(jids[0]) ? SDL_GetGamepadNameForID(jids[0]) : "Gamepad");
-                    } else {
-                        ImGui::TextDisabled("Connected Gamepad(s): None (Keyboard & Mouse active)");
-                    }
-                    SDL_free(jids);
-                }
-
-                if (rebind_index >= 0) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
-                                       "Listening for [%s]... Press any key or mouse button (Esc = cancel, Del = unbind)",
-                                       kControls[rebind_index].label);
-                } else {
-                    ImGui::TextDisabled("Click any binding button to remap (comma-separated aliases supported in gintama.ini).");
-                }
-
-                ImGui::BeginChild("##KeyTable", ImVec2(0, 0), true);
-                if (ImGui::BeginTable("##BindTbl", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-                    ImGui::TableSetupColumn("PS4 Input", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-                    ImGui::TableSetupColumn("Keyboard / Mouse Binding", ImGuiTableColumnFlags_WidthStretch, 0.42f);
-                    ImGui::TableHeadersRow();
-                    for (int i = 0; i < kControlCount; ++i) {
-                        ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0);
-                        ImGui::AlignTextToFramePadding();
-                        ImGui::TextUnformatted(kControls[i].label);
-                        ImGui::TableSetColumnIndex(1);
-                        std::string btn_txt = (rebind_index == i)
-                                                  ? ">>> Press Key... <<<"
-                                                  : (st.key_binds[i].empty() ? "(Unbound)" : st.key_binds[i]);
-                        btn_txt += "##bind_" + std::to_string(i);
-                        if (ImGui::Button(btn_txt.c_str(), ImVec2(-1, 0))) {
-                            rebind_index = (rebind_index == i) ? -1 : i;
-                        }
-                    }
-                    ImGui::EndTable();
-                }
-                ImGui::EndChild();
-                ImGui::EndTabItem();
-            }
-
-            // ================= TAB 4: AUDIO & ADVANCED =================
-            if (ImGui::BeginTabItem("  Audio & Advanced  ")) {
-                ImGui::Spacing();
-                ImGui::Checkbox("Enable Audio Output (WASAPI / PulseAudio)", &st.audio_enabled);
-                ImGui::Checkbox("Save Frame Stats & Debug Logs", &st.save_log);
-                ImGui::Checkbox("Skip CPU Instruction Check (BB_SKIP_CPU_CHECK)", &st.skip_cpu_check);
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::Spacing();
-                ImGui::Text("Config File: %s", cfg->config_path[0] ? cfg->config_path : "gintama.ini");
-                ImGui::Spacing();
-                if (ImGui::Button("Reset All Settings to Default")) {
-                    st.LoadDefaults(cfg);
-                    sfo = InspectGameDir(st.game_dir);
-                    status_msg = "Defaults restored (click Save or Play to write gintama.ini).";
+            ImGui::Spacing();
+            const float half = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+            if (ImGui::Button("Save", ImVec2(half, 32.0f))) {
+                if (st.SaveIni(cfg->config_path[0] ? cfg->config_path : "gintama.ini")) {
+                    status_msg = "Saved settings to gintama.ini";
                     status_is_error = false;
+                } else {
+                    status_msg = "Failed to save gintama.ini";
+                    status_is_error = true;
                 }
-                ImGui::EndTabItem();
             }
-
-            ImGui::EndTabBar();
+            ImGui::SameLine(0.0f, 8.0f);
+            if (ImGui::Button("Quit", ImVec2(half, 32.0f))) running = false;
         }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
 
-        // Footer bar
-        ImGui::Separator();
-        if (!status_msg.empty()) {
-            ImGui::TextColored(status_is_error ? ImVec4(1.0f, 0.42f, 0.42f, 1.0f) : ImVec4(0.45f, 0.90f, 0.55f, 1.0f),
-                               "%s", status_msg.c_str());
-        } else {
-            ImGui::TextDisabled("Config: %s", cfg->config_path[0] ? cfg->config_path : "gintama.ini");
-        }
+        // Subtle vertical divider between sidebar and main stage
+        bg_dl->AddLine(ImVec2(sidebar_w, 2.5f), ImVec2(sidebar_w, float(wh)), IM_COL32(255, 255, 255, 26), 1.0f);
 
-        const float btn_w = 110.0f;
-        const float play_w = 190.0f;
-        const float total_w = btn_w * 2 + play_w + 20.0f;
-        ImGui::SameLine(std::max(10.0f, float(ww) - total_w - 16.0f));
+        // ==================== RIGHT CONTENT STAGE ====================
+        ImGui::SetCursorPos(ImVec2(sidebar_w, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 24.0f));
+        ImGui::BeginChild("##MainStage", ImVec2(float(ww) - sidebar_w, float(wh)),
+                          ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+        {
+            if (page == 0) {
+                // ---- HOME HERO VIEW (lets pic0.png Gintoki sumi-e art shine unobstructed) ----
+                const float footer_h = 104.0f;
+                const float title_block_h = 84.0f;
+                float top_push = std::max(40.0f, ImGui::GetContentRegionAvail().y - footer_h - title_block_h - 14.0f);
+                ImGui::Dummy(ImVec2(0, top_push));
 
-        if (ImGui::Button("Save", ImVec2(btn_w, 34))) {
-            if (st.SaveIni(cfg->config_path[0] ? cfg->config_path : "gintama.ini")) {
-                status_msg = "Settings saved.";
-                status_is_error = false;
+                // Title with crisp subtle drop-shadow for legibility over artwork
+                const char* hero_title = sfo.valid ? sfo.title.c_str() : "Gintama Rumble";
+                if (font_title) ImGui::PushFont(font_title);
+                {
+                    ImVec2 tp = ImGui::GetCursorScreenPos();
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    dl->AddText(ImVec2(tp.x + 2.0f, tp.y + 2.0f), IM_COL32(0, 0, 0, 190), hero_title);
+                    dl->AddText(tp, IM_COL32(250, 248, 244, 255), hero_title);
+                    ImGui::Dummy(ImGui::CalcTextSize(hero_title));
+                }
+                if (font_title) ImGui::PopFont();
+
+                std::string subline;
+                if (sfo.eboot_found && sfo.supported) {
+                    const char* reg = (sfo.title_id == "CUSA08278") ? "Japan" : "Asia / English";
+                    subline = "Vulkan  ·  " + sfo.title_id + " (" + reg + ")  ·  Ver. " + sfo.app_ver;
+                } else {
+                    subline = "Vulkan  ·  Supports CUSA08278 (JP) & CUSA08279 (Asia)";
+                }
+                {
+                    ImVec2 sp = ImGui::GetCursorScreenPos();
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    dl->AddText(ImVec2(sp.x + 1.0f, sp.y + 1.0f), IM_COL32(0, 0, 0, 180), subline.c_str());
+                    dl->AddText(sp, IM_COL32(215, 214, 210, 235), subline.c_str());
+                    ImGui::Dummy(ImGui::CalcTextSize(subline.c_str()));
+                }
+
+                ImGui::Dummy(ImVec2(0, 12.0f));
+
+                // Sleek translucent bottom status bar
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.058f, 0.070f, 0.86f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 12.0f));
+                ImGui::BeginChild("##HomeBar", ImVec2(-1.0f, footer_h),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                  ImGuiWindowFlags_NoScrollbar);
+                {
+                    if (ImGui::BeginTable("##HomeSummary", 3, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("C0", ImGuiTableColumnFlags_WidthStretch, 0.30f);
+                        ImGui::TableSetupColumn("C1", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+                        ImGui::TableSetupColumn("C2", ImGuiTableColumnFlags_WidthStretch, 0.32f);
+                        ImGui::TableNextRow();
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextDisabled("DISPLAY");
+                        ImGui::Text("%s", kResPresets[st.res_idx].label);
+                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "%s · %s",
+                                           st.fullscreen ? "Fullscreen" : "Windowed", kFpsLabels[st.fps_idx]);
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextDisabled("CONTROLLER");
+                        int gp_count = 0;
+                        std::string gp_name = "Keyboard & Mouse";
+                        if (SDL_JoystickID* jids = SDL_GetGamepads(&gp_count)) {
+                            if (gp_count > 0 && SDL_GetGamepadNameForID(jids[0])) {
+                                gp_name = SDL_GetGamepadNameForID(jids[0]);
+                            }
+                            SDL_free(jids);
+                        }
+                        ImGui::Text("%s", gp_name.c_str());
+                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Overlay: Insert / L3+R3");
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::TextDisabled("GAME DATA");
+                        if (!status_msg.empty()) {
+                            ImGui::TextColored(status_is_error ? ImVec4(0.96f, 0.44f, 0.44f, 1.0f)
+                                                               : ImVec4(0.55f, 0.88f, 0.62f, 1.0f),
+                                               "%s", status_msg.c_str());
+                        } else if (sfo.eboot_found) {
+                            ImGui::Text("%s", st.game_dir);
+                        } else {
+                            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "Select folder in System");
+                        }
+                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Audio: %s",
+                                           st.audio_enabled ? "Enabled" : "Muted");
+                        ImGui::EndTable();
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 1) {
+                // ---- DISPLAY & GRAPHICS ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##DisplayCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Display & Graphics",
+                                   "Vulkan presentation, monitor target, and frame pacing.");
+
+                    if (ImGui::BeginTable("##GfxForm", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Target Monitor");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::BeginCombo("##Disp", display_labels[st.display_idx].c_str())) {
+                            for (int i = 0; i < int(display_labels.size()); ++i)
+                                if (ImGui::Selectable(display_labels[i].c_str(), i == st.display_idx)) st.display_idx = i;
+                            ImGui::EndCombo();
+                        }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Window Mode");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        const char* modes[] = {"Windowed", "Borderless Fullscreen"};
+                        ImGui::Combo("##WinMode", &st.fullscreen, modes, 2);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Resolution");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::BeginCombo("##Res", kResPresets[st.res_idx].label)) {
+                            for (int i = 0; i < kResCount; ++i)
+                                if (ImGui::Selectable(kResPresets[i].label, i == st.res_idx)) st.res_idx = i;
+                            ImGui::EndCombo();
+                        }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Frame Rate Cap");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##Fps", &st.fps_idx, kFpsLabels, kFpsCount);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Anisotropic Filtering");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##Aniso", &st.aniso_idx, kAnisoLabels, kAnisoCount);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Low Latency");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##LL", &st.low_latency_idx, kLowLatencyLabels, 3);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Upscaler");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##Up", &st.upscaler_idx, kUpscalerLabels, 3);
+
+                        ImGui::EndTable();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Fast Direct Memory Chunking (BB_LAYER_MEMORY=0, recommended for fast boot)",
+                                    &st.fast_memory);
+                    ImGui::Checkbox("Show FPS Counter Overlay", &st.show_fps);
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 2) {
+                // ---- CONTROLS & KEYBINDINGS ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 18.0f));
+                ImGui::BeginChild("##CtrlCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Controls & Keybindings",
+                                   "Click any keycap to remap. Esc cancels, Delete clears. Gamepads work automatically.");
+
+                    if (ImGui::Button("Gintama Musou (WASD + J/K/L/I)")) st.ApplyPreset(true);
+                    ImGui::SameLine();
+                    if (ImGui::Button("Mouse + WASD")) st.ApplyPreset(false);
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Mouse Look", &st.mouse_look);
+
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderInt("Stick Deadzone", &st.pad_deadzone, 0, 35);
+                    ImGui::SameLine();
+                    int gp_count = 0;
+                    if (SDL_JoystickID* jids = SDL_GetGamepads(&gp_count)) {
+                        if (gp_count > 0) {
+                            ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.0f), "  Gamepad: %s",
+                                               SDL_GetGamepadNameForID(jids[0]) ? SDL_GetGamepadNameForID(jids[0]) : "Ready");
+                        } else {
+                            ImGui::TextDisabled("  No gamepad detected");
+                        }
+                        SDL_free(jids);
+                    }
+
+                    if (rebind_index >= 0) {
+                        ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.30f, 1.0f),
+                                           "Press a key or mouse button for [%s] (Esc = cancel, Del = unbind)...",
+                                           kControls[rebind_index].action);
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::BeginChild("##KeyScroll", ImVec2(0, 0), false);
+                    if (ImGui::BeginTable("##BindGrid", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX)) {
+                        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                        ImGui::TableSetupColumn("Keycap", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        for (int i = 0; i < kControlCount; ++i) {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            DrawButtonBadge(kControls[i].badge, kControls[i].short_tag);
+                            ImGui::SameLine();
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextUnformatted(kControls[i].action);
+
+                            ImGui::TableSetColumnIndex(1);
+                            const bool listening = (rebind_index == i);
+                            if (listening) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.22f, 0.22f, 0.85f));
+                                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.75f, 0.45f, 0.95f));
+                            }
+                            std::string label = listening ? "Press any key..."
+                                                          : (st.key_binds[i].empty() ? "Unbound" : st.key_binds[i]);
+                            label += "##k" + std::to_string(i);
+                            if (ImGui::Button(label.c_str(), ImVec2(-1.0f, 0.0f))) {
+                                rebind_index = listening ? -1 : i;
+                            }
+                            if (listening) ImGui::PopStyleColor(2);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
             } else {
-                status_msg = "Failed to save config file.";
-                status_is_error = true;
+                // ---- SYSTEM, PATHS & AUDIO ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##SysCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "System, Paths & Audio",
+                                   "Select your decrypted CUSA08278 or CUSA08279 dump folder and save directory.");
+
+                    ImGui::Text("Game Dump Folder");
+                    ImGui::SetNextItemWidth(-112.0f);
+                    if (ImGui::InputText("##GDir", st.game_dir, sizeof(st.game_dir))) {
+                        sfo = InspectGameDir(st.game_dir);
+                        ReloadArtwork(st.game_dir);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Browse...##G", ImVec2(102.0f, 0.0f))) {
+                        std::scoped_lock lock(pick.mu);
+                        if (!pick.pending) {
+                            pick.pending = true;
+                            pick.target = 0;
+                            SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.game_dir, false);
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Text("Saves & Shader Cache Folder");
+                    ImGui::SetNextItemWidth(-112.0f);
+                    ImGui::InputText("##UDir", st.user_dir, sizeof(st.user_dir));
+                    ImGui::SameLine();
+                    if (ImGui::Button("Browse...##U", ImVec2(102.0f, 0.0f))) {
+                        std::scoped_lock lock(pick.mu);
+                        if (!pick.pending) {
+                            pick.pending = true;
+                            pick.target = 1;
+                            SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.user_dir, false);
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    if (ImGui::BeginTable("##SysForm", 2, ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                        ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Console Language");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::BeginCombo("##Lang", kLanguages[st.language_idx].label)) {
+                            for (int i = 0; i < kLangCount; ++i)
+                                if (ImGui::Selectable(kLanguages[i].label, i == st.language_idx)) st.language_idx = i;
+                            ImGui::EndCombo();
+                        }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Player Name");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::InputText("##PName", st.user_name, sizeof(st.user_name));
+
+                        ImGui::EndTable();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Enable Audio Output (WASAPI / PulseAudio)", &st.audio_enabled);
+                    ImGui::Checkbox("Save Performance & Debug Logs", &st.save_log);
+                    ImGui::Checkbox("Skip CPU Feature Check (BB_SKIP_CPU_CHECK)", &st.skip_cpu_check);
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    if (ImGui::Button("Reset All Settings to Default")) {
+                        st.LoadDefaults(cfg);
+                        sfo = InspectGameDir(st.game_dir);
+                        ReloadArtwork(st.game_dir);
+                        status_msg = "Defaults restored.";
+                        status_is_error = false;
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
             }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Exit", ImVec2(btn_w, 34))) {
-            running = false;
-        }
-        ImGui::SameLine();
-
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.34f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.68f, 0.42f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.45f, 0.27f, 1.0f));
-        ImGui::BeginDisabled(!sfo.eboot_found);
-        if (ImGui::Button("PLAY GINTAMA", ImVec2(play_w, 34))) {
-            st.SaveIni(cfg->config_path[0] ? cfg->config_path : "gintama.ini");
-            st.ApplyToEnvAndConfig(cfg);
-            std::string err;
-            if (EnsurePrepared(cfg, err)) {
-                launch_play = true;
-                running = false;
-            } else {
-                status_msg = err;
-                status_is_error = true;
-            }
-        }
-        ImGui::EndDisabled();
-        ImGui::PopStyleColor(3);
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
 
         ImGui::End();
 
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 20, 22, 28, 255);
+        SDL_SetRenderDrawColor(renderer, 12, 12, 15, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
     }
 
+    tex_hero.Destroy();
+    tex_alt.Destroy();
+    tex_icon.Destroy();
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
