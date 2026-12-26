@@ -83,9 +83,11 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     debug_overlay = bb_env_on("BB_DEBUG_MOTION");
     const char* upscaler = bb_env("BB_UPSCALER");
     // The upscaler can be switched on from the menu at any time: the camera is always tracked
-    // unless BB_UPSCALER=none (or a non-Bloodborne game without BB_UPSCALE_BEFORE_CS).
+    // unless BB_UPSCALER=none (or an unsupported non-Bloodborne game without BB_UPSCALE_BEFORE_CS).
+    is_gintama = Game::Active() && Game::Active()->name &&
+                 std::strcmp(Game::Active()->name, "Gintama Rumble") == 0;
     const bool is_non_bb = Game::Active() && Game::Active()->name &&
-                           std::strcmp(Game::Active()->name, "Bloodborne") != 0;
+                           std::strcmp(Game::Active()->name, "Bloodborne") != 0 && !is_gintama;
     const bool has_custom_trigger = bb_env("BB_UPSCALE_BEFORE_CS") && bb_env("BB_UPSCALE_BEFORE_CS")[0];
     for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0) && (!is_non_bb || has_custom_trigger);
     const auto device = instance.GetDevice();
@@ -213,6 +215,20 @@ void CameraMotion::CameraVectors(float position[3], float up[3], float right[3],
 float CameraMotion::Near() const noexcept {
     // depth = zs + zo / z is 0 at the near plane.
     return -current.proj[3] / current.proj[2];
+}
+
+float CameraMotion::Far() const noexcept {
+    if (is_gintama && current.valid) {
+        const float denom = current.proj[2] - 1.0f;
+        if (std::abs(denom) > 1e-9f) {
+            const float far_plane = -current.proj[3] / denom;
+            if (std::isfinite(far_plane) && far_plane > 10.0f && far_plane < 1e7f) {
+                return far_plane;
+            }
+        }
+        return 10000.0f;
+    }
+    return 3000.0f;
 }
 
 void CameraMotion::PrintState(int frame) const {
@@ -401,6 +417,72 @@ void CameraMotion::OnConstants(const float* data) {
             -(v[0] * v[3] + v[4] * v[7] + v[8] * v[11]),
             -(v[1] * v[3] + v[5] * v[7] + v[9] * v[11]),
             -(v[2] * v[3] + v[6] * v[7] + v[10] * v[11])};
+    }
+}
+
+void CameraMotion::OnGintamaConstants(const float* data) {
+    if (pass_has_camera || side_pass || !data) {
+        return;
+    }
+    // Tamsoft 448-byte camera CB:
+    //   data[64..79] = 4x4 View matrix (row-major, right-handed -z forward; row 3 == (0,0,0,1))
+    //   data[80..95] = 4x4 OpenGL [-1,1] Projection (p00>0, p11>0, p22<-0.5, p23<0, p32=-1, p33=0)
+    if (std::abs(data[76]) > 1e-4f || std::abs(data[77]) > 1e-4f ||
+        std::abs(data[78]) > 1e-4f || std::abs(data[79] - 1.0f) > 1e-4f ||
+        data[80] < 0.1f || data[80] > 50.0f || data[85] < 0.1f || data[85] > 50.0f ||
+        data[90] > -0.5f || data[91] >= 0.0f ||
+        std::abs(data[94] + 1.0f) > 1e-4f || std::abs(data[95]) > 1e-4f) {
+        return;
+    }
+    // Convert right-handed (-z forward) view to camera_motion.comp's +z forward convention by
+    // negating row 2 of the view matrix.
+    std::memcpy(pass_camera.view.data(), data + 64, 8 * sizeof(float));
+    pass_camera.view[8]  = -data[72];
+    pass_camera.view[9]  = -data[73];
+    pass_camera.view[10] = -data[74];
+    pass_camera.view[11] = -data[75];
+    pass_camera.inv_view = InverseAffine(pass_camera.view);
+
+    static const float forced_y = [] {
+        const char* env = bb_env("BB_CAMERA_Y");
+        return !env ? 0.0f : std::strcmp(env, "up") == 0 ? -1.0f : std::strcmp(env, "down") == 0 ? 1.0f : 0.0f;
+    }();
+    const float y_sign = (forced_y != 0.0f ? forced_y : gbuffer_y_sign) *
+                         (BbToggle::Disabled(BbToggle::CameraYFlip) ? -1.0f : 1.0f);
+    // OpenGL NDC z in [-1, 1] with w = -z_view mapped to Vulkan depth in [0, 1] with z_pos = -z_view:
+    //   depth = 0.5 * (-p22 + p23 / z_pos) + 0.5 = (0.5 - 0.5 * p22) + (0.5 * p23) / z_pos.
+    pass_camera.proj = {data[80] * gbuffer_x_sign, data[85] * y_sign,
+                        0.5f - 0.5f * data[90], 0.5f * data[91]};
+    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f &&
+                        std::isfinite(pass_camera.proj[2]) && std::isfinite(pass_camera.proj[3]);
+    if (!pass_camera.valid) {
+        return;
+    }
+    {
+        static int last_sign = 0;
+        const int sign = (data[85] < 0.0f ? -2 : 2) + (gbuffer_y_sign < 0.0f ? -1 : 1);
+        if (sign != last_sign) {
+            last_sign = sign;
+            std::printf("Camera motion (Gintama): proj x %.4f y %.4f zs %.6f zo %.6f (near %.3f), "
+                        "viewport y %s\n",
+                        pass_camera.proj[0], pass_camera.proj[1], pass_camera.proj[2],
+                        pass_camera.proj[3], -pass_camera.proj[3] / pass_camera.proj[2],
+                        gbuffer_y_sign < 0.0f ? "flipped" : "not flipped");
+        }
+    }
+    if (depth_id) {
+        const auto& depth = texture_cache.GetImage(depth_id);
+        const std::array<u32, 2> size{depth.info.size.width, depth.info.size.height};
+        if (size != render_size) {
+            std::printf("Camera motion: scene render size %ux%u\n", size[0], size[1]);
+            render_size = size;
+        }
+    }
+    pass_has_camera = true;
+    frame_has_camera = true;
+    if (frame_gbuffer_passes <= pass_positions.size() && frame_gbuffer_passes > 0) {
+        const auto& inv = pass_camera.inv_view;
+        pass_positions[frame_gbuffer_passes - 1] = {inv[3], inv[7], inv[11]};
     }
 }
 

@@ -626,28 +626,60 @@ FrameGeneration::Target& FrameGeneration::EnsureTarget(u32 index) {
 }
 
 vk::ImageView FrameGeneration::ColorView(vk::Image image, vk::Format format) {
-    if (color_view && color_viewed == image && color_view_format == format) {
-        return *color_view;
+    for (const auto& entry : color_views) {
+        if (entry.view && entry.image == image && entry.format == format) {
+            return *entry.view;
+        }
     }
-    WaitAsyncIdle();
-    scheduler.Finish(); // the last generation may still read through the old view
-    color_view = Check<"create a frame generation colour view">(
+    auto& slot = color_views[color_view_next++ % color_views.size()];
+    if (slot.view) {
+        WaitAsyncIdle();
+        scheduler.Finish(); // an evicted slot's view may still be in flight
+    }
+    slot.view = Check<"create a frame generation colour view">(
         instance.GetDevice().createImageViewUnique({
             .image = image,
             .viewType = vk::ImageViewType::e2D,
             .format = format,
             .subresourceRange = ColorRange,
         }));
-    color_viewed = image;
-    color_view_format = format;
-    return *color_view;
+    slot.image = image;
+    slot.format = format;
+    return *slot.view;
 }
 
-void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
+void FrameGeneration::InvalidateColorViews() {
+    bool any = false;
+    for (const auto& entry : color_views) {
+        if (entry.view) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        return;
+    }
+    WaitAsyncIdle();
+    scheduler.Finish();
+    for (auto& entry : color_views) {
+        entry = {};
+    }
+    color_view_next = 0;
+}
+
+void FrameGeneration::Interpolate(vk::Image color, VAddr display, bool external_color,
+                                  u32 external_width, u32 external_height,
+                                  vk::Format external_format) {
     Stats();
     (void)display; // one set of outputs for all display buffers: the interpolation, the display
                    // pass and the presenter's encode are all in the draw stream's order
-    if (!scene_captured || color != scene.color) {
+    if (!scene_captured || (!external_color && color != scene.color) || !color) {
+        return;
+    }
+    if (external_color &&
+        ((external_width != 0 &&
+          (external_width != scene.width || external_height != scene.height)) ||
+         (external_format != vk::Format::eUndefined && external_format != scene.color_format))) {
         return;
     }
     const int provider = last_provider;

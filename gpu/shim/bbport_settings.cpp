@@ -546,6 +546,49 @@ void Save() {
     }
 }
 
+void WriteKey(const char* key, const char* value) {
+    if (!key || !key[0] || !value) {
+        return;
+    }
+    const std::string target_key{key};
+    std::string out;
+    bool replaced = false;
+    if (FILE* file = std::fopen(Path(), "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), file)) {
+            std::string text{line};
+            text.erase(text.find_last_not_of("\r\n") + 1);
+            const auto eq = text.find('=');
+            if (!text.empty() && text[0] != '#' && eq != std::string::npos) {
+                std::string k = text.substr(0, eq);
+                k.erase(k.find_last_not_of(" \t") + 1);
+                k.erase(0, k.find_first_not_of(" \t"));
+                if (k == target_key) {
+                    out += target_key + "=" + value + "\n";
+                    replaced = true;
+                    continue;
+                }
+            }
+            out += text + "\n";
+        }
+        std::fclose(file);
+    }
+    if (!replaced) {
+        out += target_key + "=" + value + "\n";
+    }
+    const std::string temporary = std::string(Path()) + ".tmp";
+    FILE* file = std::fopen(temporary.c_str(), "w");
+    bool ok = file && std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    ok = file && std::fclose(file) == 0 && ok;
+    std::error_code error;
+    if (ok) {
+        std::filesystem::rename(temporary, Path(), error);
+    }
+    if (!ok || error) {
+        std::printf("Settings: cannot update %s in %s\n", key, Path());
+    }
+}
+
 float PresetScale(int preset) {
     static constexpr float scales[PresetCount] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
     return scales[std::clamp(preset, 0, PresetCount - 1)];

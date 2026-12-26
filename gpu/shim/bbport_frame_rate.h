@@ -19,5 +19,10 @@ bool Unlocked();
 /// breaks (the cinematic of Laurence, the optional boss: a hang above 30 FPS, as with the
 /// community 60 FPS patch).
 void SetLimit(int fps);
+/// Explicitly removes any frame rate cap while running (unlike SetLimit(0), which restores the
+/// launch-time limit).
+void SetUncapped();
 int Limit();
+/// -1 when not overridden in-game yet; 0 = explicitly uncapped; >0 = explicit FPS cap.
+int LiveLimitOverride();
 } // namespace BbFrameRate

@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winhttp.h>
 #else
 #include <cerrno>
 #include <sys/wait.h>
@@ -34,6 +35,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -47,6 +49,7 @@ extern "C" {
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -248,16 +251,17 @@ constexpr int kAnisoCount = 5;
 
 constexpr const char* kLowLatencyValues[] = {"off", "on", "boost"};
 
-constexpr const char* kUpscalerValues[] = {"off", "fsr1", "fsr3", "fsr4", "fsr_amd", "dlss"};
+constexpr const char* kUpscalerValues[] = {"off", "fsr1", "fsr3", "fsr4", "fsr_amd", "dlss", "taa"};
 constexpr const char* kUpscalerLabels[] = {
     "Off (Native)",
-    "AMD FSR 1.0 (Spatial EASU + RCAS)",
+    "AMD FSR 1.0 (Spatial)",
     "AMD FSR 3.1 (Temporal)",
     "AMD FSR 4 (INT8)",
-    "AMD FSR 4 (AMD Driver DLL)",
+    "AMD FSR 4 (AMD DLL)",
     "NVIDIA DLSS (RTX)",
+    "TAA (Native AA)",
 };
-constexpr int kUpscalerCount = 6;
+constexpr int kUpscalerCount = 7;
 
 constexpr const char* kPresetLabels[] = {
     "Native AA (100%)",
@@ -445,7 +449,7 @@ SfoInfo InspectGameDir(const std::string& dir) {
         }
     }
     info.valid = !info.title_id.empty();
-    info.supported = (info.title_id == "CUSA08278" || info.title_id == "CUSA08279");
+    info.supported = (info.title_id == "CUSA08201" || info.title_id == "CUSA08278" || info.title_id == "CUSA08279");
     return info;
 }
 
@@ -560,8 +564,13 @@ struct LauncherState {
             } else if (k == "low_latency") {
                 for (int i = 0; i < 3; ++i) if (v == kLowLatencyValues[i]) low_latency_idx = i;
             } else if (k == "upscaler") {
-                if (v == "none") upscaler_idx = 0;
-                for (int i = 0; i < kUpscalerCount; ++i) if (v == kUpscalerValues[i]) upscaler_idx = i;
+                if (v == "none" || v == "off") upscaler_idx = 0;
+                else if (v == "fsr411") upscaler_idx = 3;
+                else {
+                    for (int i = 0; i < kUpscalerCount; ++i) {
+                        if (v == kUpscalerValues[i]) upscaler_idx = i;
+                    }
+                }
             } else if (k == "preset") {
                 preset_idx = std::clamp(std::atoi(v.c_str()), 0, kPresetCount - 1);
             } else if (k == "sharpen") {
@@ -668,6 +677,241 @@ struct LauncherState {
         if (!audio_enabled) SetEnvVar("BB_AUDIO", "none");
         if (save_log) SetEnvVar("BB_SAVE_LOG", "1");
         if (skip_cpu_check) SetEnvVar("BB_SKIP_CPU_CHECK", "1");
+    }
+};
+
+#ifndef GINTAMA_APP_VERSION
+#define GINTAMA_APP_VERSION "v0.1"
+#endif
+
+constexpr const char* kAppVersion = GINTAMA_APP_VERSION;
+constexpr const char* kRepoUrl = "https://github.com/kagefortysix/gintamarecomp";
+constexpr const char* kReleasesUrl = "https://github.com/kagefortysix/gintamarecomp/releases";
+
+std::vector<int> ParseVersionNums(const std::string& tag) {
+    std::vector<int> nums;
+    int cur = 0;
+    bool in_num = false;
+    for (unsigned char ch : tag) {
+        if (std::isdigit(ch)) {
+            if (cur <= 100000000) cur = cur * 10 + (ch - '0');
+            in_num = true;
+        } else if (in_num) {
+            nums.push_back(cur);
+            cur = 0;
+            in_num = false;
+        }
+    }
+    if (in_num) nums.push_back(cur);
+    return nums;
+}
+
+bool IsNewerVersion(const std::string& latest, const std::string& current) {
+    auto a = ParseVersionNums(latest);
+    auto b = ParseVersionNums(current);
+    const std::size_t n = std::max(a.size(), b.size());
+    if (n == 0) return !latest.empty() && latest != current;
+    for (std::size_t i = 0; i < n; ++i) {
+        int va = i < a.size() ? a[i] : 0;
+        int vb = i < b.size() ? b[i] : 0;
+        if (va != vb) return va > vb;
+    }
+    return false;
+}
+
+std::string ExtractJsonString(const std::string& json, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = json.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    std::string out;
+    for (std::size_t i = pos + 1; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            char next = json[++i];
+            if (next == '"' || next == '\\' || next == '/') out.push_back(next);
+            else if (next == 'n') out.push_back('\n');
+            else out.push_back(next);
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+struct HttpFetchResult {
+    int status_code = 0;
+    std::string body;
+    std::string error;
+};
+
+HttpFetchResult FetchLatestReleaseJson() {
+    HttpFetchResult res{};
+#ifdef _WIN32
+    HINTERNET hSession = WinHttpOpen(L"gintamarecomp-launcher/1.0",
+                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        res.error = "Could not initialize Windows HTTP client.";
+        return res;
+    }
+    WinHttpSetTimeouts(hSession, 6000, 6000, 8000, 8000);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        res.error = "Could not connect to GitHub API.";
+        return res;
+    }
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, L"GET", L"/repos/kagefortysix/gintamarecomp/releases/latest",
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.error = "Could not create HTTPS request.";
+        return res;
+    }
+    const wchar_t* hdrs = L"Accept: application/vnd.github+json\r\n";
+    BOOL ok = WinHttpSendRequest(hRequest, hdrs, DWORD(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(hRequest, nullptr);
+    if (!ok) {
+        res.error = "Network request failed (check your internet connection).";
+    } else {
+        DWORD status = 0, status_sz = sizeof(status);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            res.status_code = int(status);
+        }
+        char buf[4096];
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && res.body.size() < 262144) {
+            DWORD to_read = std::min<DWORD>(avail, sizeof(buf));
+            DWORD read_now = 0;
+            if (!WinHttpReadData(hRequest, buf, to_read, &read_now) || read_now == 0) break;
+            res.body.append(buf, read_now);
+        }
+    }
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+#else
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        res.error = "Could not create pipe for update check.";
+        return res;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        res.error = "Could not start curl for update check.";
+        return res;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        const char* argv[] = {
+            "curl", "-sSL", "--max-time", "8",
+            "-w", "\n%{http_code}",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "User-Agent: gintamarecomp-launcher/1.0",
+            "https://api.github.com/repos/kagefortysix/gintamarecomp/releases/latest",
+            nullptr
+        };
+        execvp("curl", const_cast<char* const*>(argv));
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (res.body.size() < 262144) {
+            res.body.append(buf, std::min<std::size_t>(std::size_t(n), 262144 - res.body.size()));
+        }
+    }
+    close(pipefd[0]);
+    int st_code = 0;
+    while (waitpid(pid, &st_code, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(st_code) || WEXITSTATUS(st_code) != 0) {
+        res.error = "Network request failed (requires curl and internet connection).";
+    } else if (auto nl = res.body.rfind('\n'); nl != std::string::npos) {
+        res.status_code = std::atoi(res.body.substr(nl + 1).c_str());
+        res.body.resize(nl);
+    }
+#endif
+    return res;
+}
+
+struct UpdateChecker {
+    enum class State { Idle, Checking, UpToDate, UpdateAvailable, NoReleases, Error };
+    std::mutex mu;
+    State state = State::Idle;
+    std::string latest_tag;
+    std::string release_url;
+    std::string message;
+    std::thread worker;
+
+    ~UpdateChecker() {
+        if (worker.joinable()) worker.join();
+    }
+
+    void StartCheck() {
+        {
+            std::scoped_lock lock(mu);
+            if (state == State::Checking) return;
+        }
+        if (worker.joinable()) worker.join();
+        {
+            std::scoped_lock lock(mu);
+            state = State::Checking;
+            latest_tag.clear();
+            release_url.clear();
+            message = "Checking GitHub for updates...";
+        }
+        worker = std::thread([this]() {
+            HttpFetchResult r = FetchLatestReleaseJson();
+            std::scoped_lock lock(mu);
+            if (!r.error.empty()) {
+                state = State::Error;
+                message = r.error;
+            } else if (r.status_code == 404) {
+                state = State::NoReleases;
+                message = std::string("No GitHub release published yet (current build: ") + kAppVersion + ").";
+            } else if (r.status_code != 200) {
+                state = State::Error;
+                message = "GitHub API returned HTTP " + std::to_string(r.status_code) + ".";
+            } else {
+                std::string tag = ExtractJsonString(r.body, "tag_name");
+                std::string url = ExtractJsonString(r.body, "html_url");
+                if (url.rfind("https://github.com/", 0) != 0) url = kReleasesUrl;
+                if (tag.empty()) {
+                    state = State::Error;
+                    message = "Could not parse latest release tag from GitHub.";
+                } else if (IsNewerVersion(tag, kAppVersion)) {
+                    state = State::UpdateAvailable;
+                    latest_tag = tag;
+                    release_url = url;
+                    message = "New update available: " + tag + " (installed: " + kAppVersion + ")";
+                } else {
+                    state = State::UpToDate;
+                    latest_tag = tag;
+                    release_url = url;
+                    message = "You are up to date (" + tag + ").";
+                }
+            }
+        });
     }
 };
 
@@ -1583,7 +1827,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
-    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=System
+    UpdateChecker updater;
+    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=System, 6=Credits
     int rebind_index = -1;
     int trophy_filter = 0; // 0=All, 1=Unlocked, 2=Locked
     bool show_hidden_trophies = false;
@@ -1726,7 +1971,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             std::string meta;
             ImVec4 meta_col;
             if (sfo.eboot_found && sfo.supported) {
-                const char* reg = (sfo.title_id == "CUSA08278") ? "JP" : "ASIA";
+                const char* reg = (sfo.title_id == "CUSA08201")   ? "JP AV"
+                                  : (sfo.title_id == "CUSA08278") ? "ASIA EN"
+                                                                  : "ASIA";
                 meta = sfo.title_id + "  ·  " + reg + "  ·  v" + sfo.app_ver;
                 meta_col = ImVec4(0.68f, 0.86f, 0.72f, 0.95f);
             } else if (sfo.eboot_found) {
@@ -1745,8 +1992,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             ImGui::Spacing();
 
             // Bespoke left-accent navigation list
-            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "System"};
-            for (int i = 0; i < 6; ++i) {
+            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "System", "About"};
+            for (int i = 0; i < 7; ++i) {
                 if (DrawSidebarNavItem(nav_labels[i], page == i)) {
                     page = i;
                     rebind_index = -1;
@@ -1821,7 +2068,13 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 ImGui::Dummy(ImVec2(0, top_push));
 
                 // Title with crisp subtle drop-shadow for legibility over artwork
-                const char* hero_title = sfo.valid ? sfo.title.c_str() : "Gintama Rumble";
+                bool title_ascii = sfo.valid && !sfo.title.empty();
+                for (unsigned char ch : sfo.title) {
+                    if (ch >= 0x80) { title_ascii = false; break; }
+                }
+                const char* hero_title = title_ascii ? sfo.title.c_str()
+                                         : (sfo.title_id == "CUSA08201" ? "Gintama Rumble - AV Edition"
+                                                                        : "Gintama Rumble");
                 if (font_title) ImGui::PushFont(font_title);
                 {
                     ImVec2 tp = ImGui::GetCursorScreenPos();
@@ -1834,10 +2087,12 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
 
                 std::string subline;
                 if (sfo.eboot_found && sfo.supported) {
-                    const char* reg = (sfo.title_id == "CUSA08278") ? "Japan" : "Asia / English";
+                    const char* reg = (sfo.title_id == "CUSA08201")   ? "Japan - AV Edition"
+                                      : (sfo.title_id == "CUSA08278") ? "Asia / English"
+                                                                      : "Asia / Multi";
                     subline = "Vulkan  ·  " + sfo.title_id + " (" + reg + ")  ·  Ver. " + sfo.app_ver;
                 } else {
-                    subline = "Vulkan  ·  Supports CUSA08278 (JP) & CUSA08279 (Asia)";
+                    subline = "Vulkan  ·  Supports CUSA08201 (JP AV), CUSA08278 & CUSA08279 (Asia)";
                 }
                 {
                     ImVec2 sp = ImGui::GetCursorScreenPos();
@@ -1879,7 +2134,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             SDL_free(jids);
                         }
                         ImGui::Text("%s", gp_name.c_str());
-                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Overlay: Insert / L3+R3");
+                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Overlay: Insert / Hold Select");
 
                         ImGui::TableSetColumnIndex(2);
                         ImGui::TextDisabled("GAME DATA");
@@ -1929,7 +2184,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         dl->AddRect(bp0, bp1, IM_COL32(255, 255, 255, 28), 5.0f);
                         dl->AddRectFilled(ImVec2(bp0.x, bp0.y + 4.0f), ImVec2(bp0.x + 3.5f, bp1.y - 4.0f), accent, 2.0f);
 
-                        std::string caps = "FSR 1.0";
+                        std::string caps = "FSR 3.1 · Frame Gen";
                         if (gpu.has_anti_lag) caps += " · Anti-Lag 2";
                         if (gpu.has_reflex) caps += " · Reflex";
                         if (gpu.vendor == GPU_NVIDIA) caps += gpu.has_dlss_dll ? " · DLSS" : " · DLSS (no DLL)";
@@ -2017,13 +2272,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         ImGui::SetNextItemWidth(-1.0f);
                         ImGui::Combo("##Up", &st.upscaler_idx, kUpscalerLabels, kUpscalerCount);
 
-                        if (st.upscaler_idx >= 2) {
-                            ImGui::TableNextRow();
-                            ImGui::TableSetColumnIndex(0); FormRowLabel("Upscale Quality");
-                            ImGui::TableSetColumnIndex(1);
-                            ImGui::SetNextItemWidth(-1.0f);
-                            ImGui::Combo("##Preset", &st.preset_idx, kPresetLabels, kPresetCount);
-                        }
+                        const bool needs_preset = (st.upscaler_idx >= 1 && st.upscaler_idx <= 5);
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Upscale Quality");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::BeginDisabled(!needs_preset);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##UpPreset", &st.preset_idx, kPresetLabels, kPresetCount);
+                        ImGui::EndDisabled();
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0); FormRowLabel("RCAS Sharpening");
@@ -2039,7 +2295,11 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         ImGui::TableSetColumnIndex(0); FormRowLabel("Frame Generation");
                         ImGui::TableSetColumnIndex(1);
                         ImGui::SetNextItemWidth(-1.0f);
-                        ImGui::Combo("##FG", &st.frame_gen_idx, kFrameGenLabels, kFrameGenCount);
+                        if (ImGui::Combo("##FrameGen", &st.frame_gen_idx, kFrameGenLabels, kFrameGenCount)) {
+                            if (st.frame_gen_idx > 0 && st.upscaler_idx == 0) {
+                                st.upscaler_idx = 2; // Auto-enable FSR 3.1 when Frame Gen is turned on
+                            }
+                        }
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0);
@@ -2059,19 +2319,19 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         ImGui::EndTable();
                     }
 
-                    if (st.upscaler_idx == 1) {
+                    if (st.upscaler_idx == 2) {
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.86f, 0.64f, 0.95f));
-                        ImGui::TextWrapped("Active in Gintama Rumble: AMD FSR 1.0 (EASU + RCAS) runs natively on all GPUs.");
+                        ImGui::TextWrapped("AMD FSR 3.1 Temporal Upscaling uses Gintama's live 3D camera motion vectors "
+                                           "and depth buffer, keeping 2D HUD sharp at native output resolution.");
                         ImGui::PopStyleColor();
-                    } else if (st.upscaler_idx == 5 && gpu.vendor != GPU_NVIDIA) {
+                    } else if (st.upscaler_idx == 5 && !gpu.has_dlss_dll) {
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.76f, 0.35f, 0.95f));
-                        ImGui::TextWrapped("NVIDIA DLSS requires an NVIDIA RTX GPU + nvngx_dlss.dll next to gintama.exe.");
+                        ImGui::TextWrapped("NVIDIA DLSS requires nvngx_dlss.dll beside gintama.exe (falls back to FSR 3.1 if missing).");
                         ImGui::PopStyleColor();
-                    } else if (st.upscaler_idx >= 2 || st.frame_gen_idx > 0) {
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.74f, 0.78f, 0.95f));
-                        ImGui::TextWrapped("Temporal FSR 3.1/4, DLSS & Frame Gen activate once a shader trigger "
-                                           "(BB_UPSCALE_BEFORE_CS) is configured. Use FSR 1.0 or RCAS for immediate "
-                                           "upscaling & sharpening in Gintama Rumble.");
+                    }
+                    if ((st.upscaler_idx == 4 || st.frame_gen_idx == 2) && !gpu.has_amd_fsr_dll) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.76f, 0.35f, 0.95f));
+                        ImGui::TextWrapped("AMD Driver DLL mode requires amd_fidelityfx_loader_vk.dll beside gintama.exe.");
                         ImGui::PopStyleColor();
                     }
 
@@ -2461,7 +2721,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
-            } else {
+            } else if (page == 5) {
                 // ---- SYSTEM, PATHS & AUDIO ----
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
@@ -2469,7 +2729,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
                 {
                     SectionHeading(font_sub, "System, Paths & Audio",
-                                   "Select your decrypted CUSA08278 or CUSA08279 dump folder and save directory.");
+                                   "Select your decrypted CUSA08201, CUSA08278, or CUSA08279 dump folder and save directory.");
 
                     ImGui::Text("Game Dump Folder");
                     ImGui::SetNextItemWidth(-112.0f);
@@ -2543,6 +2803,155 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         status_msg = "Defaults restored.";
                         status_is_error = false;
                     }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else {
+                // ---- ABOUT & UPDATES ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##AboutCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "About & Updates",
+                                   "gintamarecomp  -  Gintama Rumble native PC port");
+
+                    // Minimalist Author & Repo Card with crimson left accent (word-wrapped for narrow windows)
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.078f, 0.086f, 0.114f, 0.92f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 14.0f));
+                    ImGui::BeginChild("##AuthorBox", ImVec2(-1.0f, 0.0f),
+                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                                          ImGuiChildFlags_AutoResizeY,
+                                      ImGuiWindowFlags_NoScrollbar);
+                    {
+                        ImVec2 bp0 = ImGui::GetWindowPos();
+                        ImVec2 bsz = ImGui::GetWindowSize();
+                        ImGui::GetWindowDrawList()->AddRectFilled(
+                            ImVec2(bp0.x, bp0.y + 6.0f), ImVec2(bp0.x + 4.0f, bp0.y + bsz.y - 6.0f),
+                            IM_COL32(201, 56, 56, 255), 2.0f);
+
+                        ImGui::TextColored(ImVec4(0.97f, 0.96f, 0.95f, 1.0f),
+                                           "Created & Maintained by Kage46 (kagefortysix)");
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.74f, 0.79f, 0.95f));
+                        ImGui::TextWrapped("Version %s   ·   GNU GPL v2.0-or-later   ·   CUSA08201 / CUSA08278 / CUSA08279",
+                                           kAppVersion);
+                        ImGui::PopStyleColor();
+                        ImGui::TextDisabled("github.com/kagefortysix/gintamarecomp");
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.79f, 0.21f, 0.20f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.89f, 0.26f, 0.25f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.16f, 0.16f, 1.0f));
+                    if (ImGui::Button("Open GitHub Repository", ImVec2(196.0f, 34.0f))) {
+                        SDL_OpenURL(kRepoUrl);
+                    }
+                    ImGui::PopStyleColor(3);
+                    ImGui::SameLine(0.0f, 10.0f);
+                    if (ImGui::Button("Full Upstream Credits", ImVec2(186.0f, 34.0f))) {
+                        fs::path credits_file = ExeDir() / "CREDITS.md";
+                        std::error_code ec;
+                        if (!fs::is_regular_file(credits_file, ec)) credits_file = fs::current_path(ec) / "CREDITS.md";
+                        if (fs::is_regular_file(credits_file, ec)) {
+                            fs::path abs_c = fs::weakly_canonical(credits_file, ec);
+                            std::string p = (ec ? credits_file : abs_c).generic_string();
+#ifdef _WIN32
+                            std::string uri = "file:///" + p;
+#else
+                            std::string uri = "file://" + p;
+#endif
+                            SDL_OpenURL(uri.c_str());
+                        } else {
+                            SDL_OpenURL("https://github.com/kagefortysix/gintamarecomp/blob/main/CREDITS.md");
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.90f, 0.34f, 0.34f, 1.0f), "SOFTWARE UPDATES");
+                    ImGui::Spacing();
+
+                    UpdateChecker::State ustate;
+                    std::string umsg, utag, uurl;
+                    {
+                        std::scoped_lock lock(updater.mu);
+                        ustate = updater.state;
+                        umsg = updater.message;
+                        utag = updater.latest_tag;
+                        uurl = updater.release_url;
+                    }
+
+                    ImGui::Text("Current Version:  %s", kAppVersion);
+                    if (ustate == UpdateChecker::State::Idle) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.60f, 0.66f, 1.0f));
+                        ImGui::TextWrapped("Click below to check GitHub Releases for a newer build.");
+                        ImGui::PopStyleColor();
+                    } else if (ustate == UpdateChecker::State::Checking) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.82f, 0.94f, 1.0f));
+                        ImGui::TextWrapped("%s", umsg.c_str());
+                        ImGui::PopStyleColor();
+                    } else if (ustate == UpdateChecker::State::UpdateAvailable) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.80f, 0.35f, 1.0f));
+                        ImGui::TextWrapped("%s", umsg.c_str());
+                        ImGui::PopStyleColor();
+                    } else if (ustate == UpdateChecker::State::UpToDate) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.88f, 0.62f, 1.0f));
+                        ImGui::TextWrapped("%s", umsg.c_str());
+                        ImGui::PopStyleColor();
+                    } else if (ustate == UpdateChecker::State::NoReleases) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.78f, 0.80f, 0.85f, 1.0f));
+                        ImGui::TextWrapped("%s", umsg.c_str());
+                        ImGui::PopStyleColor();
+                    } else {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.45f, 0.45f, 1.0f));
+                        ImGui::TextWrapped("%s", umsg.c_str());
+                        ImGui::PopStyleColor();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::BeginDisabled(ustate == UpdateChecker::State::Checking);
+                    if (ImGui::Button(ustate == UpdateChecker::State::Checking ? "Checking..." : "Check for Updates",
+                                      ImVec2(175.0f, 34.0f))) {
+                        updater.StartCheck();
+                    }
+                    ImGui::EndDisabled();
+
+                    if (ustate == UpdateChecker::State::UpdateAvailable) {
+                        ImGui::SameLine(0.0f, 10.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.56f, 0.32f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.66f, 0.39f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.46f, 0.26f, 1.0f));
+                        std::string dl_lbl = "Download Update (" + utag + ")";
+                        if (ImGui::Button(dl_lbl.c_str(), ImVec2(205.0f, 34.0f))) {
+                            SDL_OpenURL(uurl.c_str());
+                        }
+                        ImGui::PopStyleColor(3);
+                    } else {
+                        ImGui::SameLine(0.0f, 10.0f);
+                        if (ImGui::Button("Open Releases Page", ImVec2(175.0f, 34.0f))) {
+                            SDL_OpenURL(kReleasesUrl);
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextDisabled("Upstream & Open-Source Projects");
+                    ImGui::TextWrapped("Built on bbport (bloodborne_pc), shadPS4, FSR-Vulkan, AMD FidelityFX SDK, "
+                                       "Dear ImGui, SDL3, FFmpeg, LibAtrac9, Sirit, Zydis & more. See GitHub / CREDITS.md "
+                                       "for the full list of upstream contributors and licenses.");
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.56f, 0.58f, 0.64f, 1.0f));
+                    ImGui::TextWrapped("Gintama Rumble / Gintama Ranbu (c) Tamsoft / Bandai Namco Entertainment / Hideaki Sorachi. "
+                                       "Independent non-commercial fan project; no copyrighted assets or keys included.");
+                    ImGui::PopStyleColor();
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();

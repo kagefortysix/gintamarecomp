@@ -66,6 +66,19 @@ public:
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
     }
+    [[nodiscard]] bool IsGintama() const noexcept {
+        return is_gintama;
+    }
+    void OnGintamaSceneStart() noexcept {
+        display_redirect = false;
+        gintama_post_seen = false;
+    }
+    void OnGintamaHdrPass() noexcept {
+        gintama_post_seen = true;
+    }
+    [[nodiscard]] bool GintamaPostSeen() const noexcept {
+        return gintama_post_seen;
+    }
     /// A temporal upscaler accumulates this frame (Active), for passes whose noise it resolves
     /// (VBAO).
     [[nodiscard]] bool Accumulating() const {
@@ -247,6 +260,11 @@ private:
 
 
     bool enabled = false;
+    bool is_gintama = false;
+    bool gintama_post_seen = false;
+    VAddr gintama_display_addr = 0;
+    VAddr gintama_captured_display = 0;
+    VAddr display_initialized = 0;
     bool failed = false;
     /// An FSR 3 dispatch recorded on a recording thread failed; `failed` at the next frame.
     std::atomic<bool> dispatch_failed{false};
@@ -312,6 +330,7 @@ private:
         vk::Format format{};
         u32 width = 0, height = 0;
         bool valid = false;
+        bool pending_fg = false;
     };
     std::mutex display_mutex;
     int present_dump_remaining = 0, present_dump_index = 0;

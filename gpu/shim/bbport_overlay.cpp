@@ -27,6 +27,7 @@
 #include "bbport_guest_hooks.h"
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
+#include "game_profile.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h" // RegisterUserTexture: the trophy icons
@@ -58,6 +59,8 @@ extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
+extern "C" int runtime_pad_get_prompt_mode(void);
+extern "C" void runtime_pad_set_prompt_mode(int mode);
 
 
 namespace BbOverlay {
@@ -69,14 +72,10 @@ using namespace detail;
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
 bool initialized = false;
 std::atomic<bool> menu_open{false};
-bool l3_down = false, r3_down = false;
-// Issue #304: L3+R3 opens the menu only when held (OpenHoldMs), not when both sticks are pressed in
-// a fight (lock-on and camera reset); closing is immediate. The hold starts at `l3r3_since`
-// (steady clock ns, 0: not held) and is checked at each present (Visible); `open_requested` opens
-// it in Render, under the ImGui lock.
+bool back_down = false;
 constexpr long long OpenHoldMs = 800;
-std::atomic<long long> l3r3_since{0};
-std::atomic<bool> open_requested{false};
+std::atomic<long long> combo_since{0};
+std::atomic<bool> toggle_requested{false};
 long long NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -270,9 +269,383 @@ void Hint(const char* text) {
 
 namespace {
 
+bool IsGintamaOverlay() {
+    const auto* p = Game::Active();
+    return p && p->name && std::string_view(p->name) == "Gintama Rumble";
+}
+
+void ApplyGintamaOverlayTheme() {
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowPadding = ImVec2(18.0f, 16.0f);
+    style.FramePadding = ImVec2(10.0f, 6.0f);
+    style.ItemSpacing = ImVec2(10.0f, 8.0f);
+    style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+    style.WindowRounding = 8.0f;
+    style.ChildRounding = 6.0f;
+    style.FrameRounding = 5.0f;
+    style.PopupRounding = 6.0f;
+    style.GrabRounding = 4.0f;
+    style.ScrollbarRounding = 6.0f;
+    style.WindowBorderSize = 1.0f;
+    style.FrameBorderSize = 1.0f;
+
+    ImVec4* c = style.Colors;
+    c[ImGuiCol_Text]                 = ImVec4(0.95f, 0.95f, 0.96f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.56f, 0.58f, 0.64f, 1.00f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0.06f, 0.065f, 0.082f, 0.94f);
+    c[ImGuiCol_ChildBg]              = ImVec4(0.085f, 0.092f, 0.115f, 0.85f);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.08f, 0.085f, 0.105f, 0.97f);
+    c[ImGuiCol_Border]               = ImVec4(1.00f, 1.00f, 1.00f, 0.13f);
+    c[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.12f, 0.13f, 0.16f, 0.95f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.18f, 0.19f, 0.24f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.24f, 0.15f, 0.17f, 1.00f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0.08f, 0.085f, 0.105f, 0.98f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.11f, 0.07f, 0.08f, 0.98f);
+    c[ImGuiCol_TitleBgCollapsed]     = ImVec4(0.07f, 0.075f, 0.095f, 0.85f);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.05f, 0.055f, 0.07f, 0.50f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.28f, 0.29f, 0.34f, 0.85f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.42f, 0.43f, 0.48f, 0.95f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.79f, 0.22f, 0.22f, 1.00f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.92f, 0.30f, 0.30f, 1.00f);
+    c[ImGuiCol_SliderGrab]           = ImVec4(0.79f, 0.22f, 0.22f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.92f, 0.30f, 0.30f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.15f, 0.16f, 0.20f, 0.95f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.22f, 0.23f, 0.29f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.79f, 0.22f, 0.22f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.15f, 0.16f, 0.20f, 0.90f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.79f, 0.22f, 0.22f, 0.55f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.79f, 0.22f, 0.22f, 0.85f);
+    c[ImGuiCol_Separator]            = ImVec4(1.00f, 1.00f, 1.00f, 0.12f);
+    c[ImGuiCol_NavHighlight]         = ImVec4(0.90f, 0.28f, 0.28f, 1.00f);
+}
+
+void GintamaMenu() {
+    auto& s = BbSettings::Get();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float sc = base_scale;
+    const float win_w = 500.0f * sc;
+    ImVec2 pos(viewport->WorkPos.x + 36.0f * sc, viewport->WorkPos.y + 36.0f * sc);
+    if (s.menu_x >= 0.0f && s.menu_y >= 0.0f) {
+        const float margin = 80.0f * sc;
+        pos.x = viewport->WorkPos.x +
+                std::clamp(s.menu_x * viewport->WorkSize.x, 0.0f, std::max(viewport->WorkSize.x - margin, 0.0f));
+        pos.y = viewport->WorkPos.y +
+                std::clamp(s.menu_y * viewport->WorkSize.y, 0.0f, std::max(viewport->WorkSize.y - margin, 0.0f));
+    }
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(win_w, 0.0f), ImGuiCond_Always);
+    bool keep_open = true;
+    if (!ImGui::Begin("Gintama Rumble  -  Quick Settings###bbport_settings", &keep_open,
+                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
+        ImGui::End();
+        return;
+    }
+    if (!ImGui::IsWindowAppearing() && viewport->WorkSize.x > 0.0f && viewport->WorkSize.y > 0.0f) {
+        const ImVec2 at = ImGui::GetWindowPos();
+        const float fx = (at.x - viewport->WorkPos.x) / viewport->WorkSize.x;
+        const float fy = (at.y - viewport->WorkPos.y) / viewport->WorkSize.y;
+        if (std::abs(at.x - pos.x) >= 1.0f || std::abs(at.y - pos.y) >= 1.0f) {
+            s.menu_x = fx;
+            s.menu_y = fy;
+            dirty = true;
+        }
+    }
+
+    // Live status strip with crimson left accent
+    {
+        const float bw = ImGui::GetContentRegionAvail().x;
+        const float bh = 38.0f * sc;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1{p0.x + bw, p0.y + bh};
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, p1, IM_COL32(22, 24, 32, 235), 6.0f * sc);
+        dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 30), 6.0f * sc);
+        dl->AddRectFilled(ImVec2(p0.x, p0.y + 4.0f * sc), ImVec2(p0.x + 3.5f * sc, p1.y - 4.0f * sc),
+                          IM_COL32(201, 56, 56, 255), 2.0f * sc);
+
+        const u32 dw = display_width.load(std::memory_order_relaxed);
+        const u32 dh = display_height.load(std::memory_order_relaxed);
+        const auto cur_out = BbSettings::CurrentOutput();
+        const u32 shown_w = dw ? dw : u32(cur_out.width);
+        const u32 shown_h = dh ? dh : u32(cur_out.height);
+        const int up = s.upscaler.load(std::memory_order_relaxed);
+        const char* scaler_tag = up == BbSettings::UpscalerFsr3     ? "FSR 3.1"
+                                 : up == BbSettings::UpscalerFsr4   ? "FSR 4"
+                                 : up == BbSettings::UpscalerFsr411 ? "FSR 4.1"
+                                 : up == BbSettings::UpscalerFsrAmd ? "FSR 4 (AMD)"
+                                 : up == BbSettings::UpscalerDlss   ? "DLSS"
+                                 : up == BbSettings::UpscalerTaa    ? "TAA"
+                                 : up == BbSettings::UpscalerFsr1   ? "FSR 1.0"
+                                 : s.sharpen.load()                 ? "RCAS"
+                                                                    : "Native";
+        std::string left = FpsText();
+        std::string right = fmt::format("{}x{}  |  {}", shown_w, shown_h, scaler_tag);
+        const float ty = p0.y + (bh - ImGui::GetTextLineHeight()) * 0.5f;
+        dl->AddText(ImVec2(p0.x + 14.0f * sc, ty), IM_COL32(242, 242, 245, 255), left.c_str());
+        const float rw = ImGui::CalcTextSize(right.c_str()).x;
+        dl->AddText(ImVec2(p1.x - rw - 12.0f * sc, ty), IM_COL32(185, 190, 204, 240), right.c_str());
+        ImGui::Dummy(ImVec2(bw, bh + 4.0f * sc));
+    }
+
+    const auto RowBegin = [sc](const char* label) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(0.84f, 0.85f, 0.89f, 1.0f), "%s", label);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+    };
+
+    // ---- GRAPHICS & PERFORMANCE ----
+    ImGui::TextColored(ImVec4(0.90f, 0.34f, 0.34f, 1.0f), "GRAPHICS & PERFORMANCE");
+    ImGui::Separator();
+    if (ImGui::BeginTable("##GinGfx", 2, ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthFixed, 175.0f * sc);
+        ImGui::TableSetupColumn("C", ImGuiTableColumnFlags_WidthStretch);
+
+        RowBegin("Upscaler (FSR / DLSS)");
+        static constexpr int kUpValues[] = {
+            BbSettings::UpscalerOff,    BbSettings::UpscalerFsr1, BbSettings::UpscalerFsr3,
+            BbSettings::UpscalerFsr4,   BbSettings::UpscalerFsrAmd, BbSettings::UpscalerDlss,
+            BbSettings::UpscalerTaa,
+        };
+        static const char* const kUpLabels[] = {
+            "Off (Native)",
+            "AMD FSR 1.0 (Spatial)",
+            "AMD FSR 3.1 (Temporal)",
+            "AMD FSR 4 (INT8)",
+            "AMD FSR 4 (AMD DLL)",
+            "NVIDIA DLSS (RTX)",
+            "TAA (Native AA)",
+        };
+        const int cur_up = s.upscaler.load();
+        int up_idx = 0;
+        for (int i = 0; i < 7; ++i) {
+            if (kUpValues[i] == cur_up || (cur_up == BbSettings::UpscalerFsr411 && i == 3)) {
+                up_idx = i;
+                break;
+            }
+        }
+        if (ImGui::BeginCombo("##upscaler", kUpLabels[up_idx])) {
+            for (int i = 0; i < 7; ++i) {
+                const bool avail = (i == 0 || i == 1 || i == 2 || i == 6) ||
+                                   (i == 3 && s.fsr4_supported.load()) ||
+                                   (i == 4 && s.fsr_amd_supported.load()) ||
+                                   (i == 5 && s.dlss_supported.load());
+                ImGui::BeginDisabled(!avail);
+                if (ImGui::Selectable(kUpLabels[i], i == up_idx)) {
+                    Store(s.upscaler, kUpValues[i], true);
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndCombo();
+        }
+
+        const bool preset_active = (cur_up != BbSettings::UpscalerOff && cur_up != BbSettings::UpscalerTaa);
+        RowBegin("Upscale Quality");
+        static const char* const kPresetLabels[] = {
+            "Native AA (100%)",
+            "Quality (67%)",
+            "Balanced (59%)",
+            "Performance (50%)",
+            "Ultra Performance (33%)",
+        };
+        int preset = std::clamp(s.preset.load(), 0, BbSettings::PresetCount - 1);
+        ImGui::BeginDisabled(!preset_active);
+        if (ImGui::Combo("##preset", &preset, kPresetLabels, BbSettings::PresetCount)) {
+            Store(s.preset, preset, true);
+        }
+        ImGui::EndDisabled();
+        if (cur_up != BbSettings::UpscalerOff) {
+            const u32 rw = s.active_render_width.load(std::memory_order_relaxed);
+            const u32 rh = s.active_render_height.load(std::memory_order_relaxed);
+            if (rw > 0 && rh > 0) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("Internal 3D render: %ux%u", rw, rh);
+            }
+        }
+
+        RowBegin("RCAS Sharpening");
+        Checkbox("##sharpen", s.sharpen);
+        ImGui::SameLine();
+        ImGui::TextDisabled(s.sharpen ? "Enabled" : "Disabled");
+
+        const bool sharp_active = s.sharpen.load() || cur_up == BbSettings::UpscalerFsr1;
+        RowBegin("Sharpness");
+        ImGui::BeginDisabled(!sharp_active);
+        Slider("##sharpness", s.sharpness, 0.0f, 1.0f);
+        ImGui::EndDisabled();
+
+        RowBegin("Frame Generation");
+        static constexpr int kFgValues[] = {
+            BbSettings::FrameGenOff,
+            BbSettings::FrameGenFsr3,
+            BbSettings::FrameGenFsrAmd,
+            BbSettings::FrameGenDlss,
+        };
+        static const char* const kFgLabels[] = {
+            "Off",
+            "AMD FSR 3.1 Frame Gen (2x)",
+            "AMD FSR 4 Frame Gen (AMD DLL)",
+            "NVIDIA DLSS Frame Gen",
+        };
+        const int cur_fg = s.frame_generation.load();
+        int fg_idx = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (kFgValues[i] == cur_fg) fg_idx = i;
+        }
+        if (ImGui::BeginCombo("##framegen", kFgLabels[fg_idx])) {
+            for (int i = 0; i < 4; ++i) {
+                const bool avail = (i == 0) ||
+                                   (i == 1 && s.frame_generation_supported.load()) ||
+                                   (i == 2 && s.fg_amd_supported.load()) ||
+                                   (i == 3 && s.dlssg_max_multiplier.load() > 1);
+                ImGui::BeginDisabled(!avail);
+                if (ImGui::Selectable(kFgLabels[i], i == fg_idx)) {
+                    Store(s.frame_generation, kFgValues[i], true);
+                    if (kFgValues[i] != BbSettings::FrameGenOff && s.upscaler.load() == BbSettings::UpscalerOff) {
+                        Store(s.upscaler, int(BbSettings::UpscalerFsr3), true);
+                    }
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndCombo();
+        }
+
+        if (s.low_latency_supported.load(std::memory_order_relaxed)) {
+            const bool anti_lag = s.low_latency_backend.load(std::memory_order_relaxed) == 2;
+            RowBegin(anti_lag ? "AMD Anti-Lag 2" : "NVIDIA Reflex");
+            static const char* const lat_modes[] = {"Off", "On", "On + Boost"};
+            int lat = std::clamp(s.low_latency.load(), 0, BbSettings::LowLatencyCount - 1);
+            if (ImGui::Combo("##latency", &lat, lat_modes, BbSettings::LowLatencyCount)) {
+                Store(s.low_latency, lat, true);
+            }
+        }
+
+        RowBegin("FPS Limit");
+        static constexpr int kFpsSteps[] = {0, 30, 60, 90, 120, 144};
+        static const char* const kFpsLabels[] = {"Uncapped", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS"};
+        const int ov_lim = BbFrameRate::LiveLimitOverride();
+        const int active_lim = ov_lim >= 0 ? ov_lim
+                                           : (bb_env("BB_FPS_LIMIT") ? std::max(0, std::atoi(bb_env("BB_FPS_LIMIT"))) : 0);
+        int fps_idx = -1;
+        for (int i = 0; i < 6; ++i) {
+            if (kFpsSteps[i] == active_lim) {
+                fps_idx = i;
+                break;
+            }
+        }
+        char custom_fps_label[32];
+        const char* fps_preview = fps_idx >= 0 ? kFpsLabels[fps_idx]
+                                               : (std::snprintf(custom_fps_label, sizeof(custom_fps_label),
+                                                                "%d FPS (Custom)", active_lim),
+                                                  custom_fps_label);
+        if (ImGui::BeginCombo("##fpslim", fps_preview)) {
+            for (int i = 0; i < 6; ++i) {
+                if (ImGui::Selectable(kFpsLabels[i], i == fps_idx)) {
+                    if (kFpsSteps[i] == 0) {
+                        BbFrameRate::SetUncapped();
+                    } else {
+                        BbFrameRate::SetLimit(kFpsSteps[i]);
+                    }
+                    BbSettings::WriteKey("launcher.fps_limit", std::to_string(kFpsSteps[i]).c_str());
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        RowBegin("Show FPS Counter");
+        Checkbox("##showfps", s.show_fps);
+        ImGui::SameLine();
+        ImGui::TextDisabled("Top-right overlay");
+
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.90f, 0.34f, 0.34f, 1.0f), "CONTROLS & PROMPTS");
+    ImGui::Separator();
+    if (ImGui::BeginTable("##GinCtrl", 2, ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthFixed, 175.0f * sc);
+        ImGui::TableSetupColumn("C", ImGuiTableColumnFlags_WidthStretch);
+
+        RowBegin("Button Prompts");
+        static const char* const prompt_modes[] = {
+            "Auto (Active Device)",
+            "PlayStation (PS4)",
+            "Xbox (A / B / X / Y)",
+            "Keyboard & Mouse",
+        };
+        const int raw = runtime_pad_get_prompt_mode();
+        int cur = (raw >= -1 && raw <= 2) ? (raw + 1) : 0;
+        if (ImGui::Combo("##prompts", &cur, prompt_modes, 4)) {
+            runtime_pad_set_prompt_mode(cur - 1);
+            static constexpr const char* kPromptIni[] = {"auto", "playstation", "xbox", "keyboard"};
+            BbSettings::WriteKey("button_prompts", kPromptIni[cur]);
+        }
+
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    ShadersSection();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Action row: Crimson Resume + 2-click Quit Game
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.20f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.26f, 0.26f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.64f, 0.16f, 0.16f, 1.00f));
+    if (ImGui::Button("Resume", ImVec2(128.0f * sc, 32.0f * sc))) {
+        keep_open = false;
+    }
+    ImGui::PopStyleColor(3);
+
+    static bool quit_armed = false;
+    ImGui::SameLine();
+    const bool pushed_quit_col = quit_armed;
+    if (pushed_quit_col) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 1.0f));
+    }
+    if (ImGui::Button(quit_armed ? "Press again to quit###quit_btn" : "Quit Game###quit_btn",
+                      ImVec2(quit_armed ? 172.0f * sc : 124.0f * sc, 32.0f * sc))) {
+        if (quit_armed) {
+            if (dirty) {
+                BbSettings::Save();
+                dirty = false;
+            }
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&quit);
+        }
+        quit_armed = !quit_armed;
+    }
+    if (pushed_quit_col) {
+        ImGui::PopStyleColor();
+    }
+    if (quit_armed && !ImGui::IsItemFocused() && !ImGui::IsItemHovered()) {
+        quit_armed = false;
+    }
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("Insert / Hold Select to toggle  |  Settings saved automatically");
+    ImGui::End();
+    if (!keep_open) {
+        SetOpen(false);
+    }
+}
+
 // The settings menu as in 0.3 and 0.4: one window (moved with the mouse, its place kept in
 // bbport.ini), sections one under the other, ImGui's own widgets and keyboard/gamepad navigation.
 void Menu() {
+    if (IsGintamaOverlay()) {
+        GintamaMenu();
+        return;
+    }
     auto& s = BbSettings::Get();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     // Where it was moved last (bbport.ini menu_pos, a fraction of the screen), kept on screen.
@@ -337,8 +710,8 @@ void Menu() {
     // press confirms; the window thread then closes like the window's own close button.
     static bool quit_armed;
     ImGui::SameLine();
-    if (ImGui::Button(quit_armed ? BbSettings::MenuText("Press again to quit", "Нажмите ещё раз для выхода")
-                                 : BbSettings::MenuText("Quit game", "Выйти из игры"))) {
+    if (ImGui::Button(quit_armed ? BbSettings::MenuText("Press again to quit###bb_quit_btn", "Нажмите ещё раз для выхода###bb_quit_btn")
+                                 : BbSettings::MenuText("Quit game###bb_quit_btn", "Выйти из игры###bb_quit_btn"))) {
         if (quit_armed) {
             SDL_Event quit{};
             quit.type = SDL_EVENT_QUIT;
@@ -363,21 +736,27 @@ void FpsCounter() {
     ImGui::SetNextWindowPos(
         ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - pad, viewport->WorkPos.y + pad),
         ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.5f);
+    ImGui::SetNextWindowBgAlpha(0.62f);
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
     const auto& s = BbSettings::Get();
-    ImGui::Text("%s  %s", FpsText().c_str(),
-                s.upscaler == BbSettings::UpscalerFsr3     ? "FSR 3.1"
-                : s.upscaler == BbSettings::UpscalerFsr4   ? "FSR 4"
-                : s.upscaler == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
-                : s.upscaler == BbSettings::UpscalerTaa    ? "TAA"
-                : s.upscaler == BbSettings::UpscalerDlss   ? "DLSS"
-                : s.upscaler == BbSettings::UpscalerFsr1   ? "FSR 1"
-                : s.upscaler == BbSettings::UpscalerFsrAmd ? "FSR 4 (AMD)"
-                                                           : "");
+    const int up = s.upscaler.load(std::memory_order_relaxed);
+    const char* tag = up == BbSettings::UpscalerFsr3     ? "FSR 3.1"
+                      : up == BbSettings::UpscalerFsr4   ? "FSR 4"
+                      : up == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
+                      : up == BbSettings::UpscalerTaa    ? "TAA"
+                      : up == BbSettings::UpscalerDlss   ? "DLSS"
+                      : up == BbSettings::UpscalerFsr1   ? "FSR 1.0"
+                      : up == BbSettings::UpscalerFsrAmd ? "FSR 4 (AMD)"
+                      : (IsGintamaOverlay() && s.sharpen.load()) ? "RCAS"
+                                                                 : "";
+    if (tag[0]) {
+        ImGui::Text("%s  %s", FpsText().c_str(), tag);
+    } else {
+        ImGui::TextUnformatted(FpsText().c_str());
+    }
     ImGui::End();
 }
 
@@ -681,16 +1060,33 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     io.BackendPlatformName = "bbport";
 
     ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 4.0f;
-    style.Colors[ImGuiCol_WindowBg].w = 0.92f;
+    if (IsGintamaOverlay()) {
+        ApplyGintamaOverlayTheme();
+    } else {
+        ImGuiStyle& style = ImGui::GetStyle();
+        style.WindowRounding = 6.0f;
+        style.FrameRounding = 4.0f;
+        style.GrabRounding = 4.0f;
+        style.Colors[ImGuiCol_WindowBg].w = 0.92f;
+    }
 
     ImFontConfig font_config;
     font_config.FontDataOwnedByAtlas = false;
-    io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
-                                   int(bb_font_ttf_end - bb_font_ttf), 18.0f, &font_config);
+    bool loaded_sys_font = false;
+#ifdef _WIN32
+    {
+        std::error_code ec;
+        if (IsGintamaOverlay() && std::filesystem::is_regular_file("C:\\Windows\\Fonts\\segoeui.ttf", ec)) {
+            ImFontConfig win_cfg;
+            loaded_sys_font =
+                (io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 17.5f, &win_cfg) != nullptr);
+        }
+    }
+#endif
+    if (!loaded_sys_font) {
+        io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
+                                       int(bb_font_ttf_end - bb_font_ttf), 18.0f, &font_config);
+    }
 
     const vk::Instance vk_instance = instance.GetInstance();
     ImGui_ImplVulkan_LoadFunctions(
@@ -724,7 +1120,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         return;
     }
     initialized = true;
-    std::printf("Overlay: menu ready (Insert, or hold L3+R3)\n");
+    std::printf("Overlay: menu ready (Insert, Guide, or hold Select)\n");
 }
 
 void UpdateTextInput(SDL_Window* window) {
@@ -773,21 +1169,19 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
         const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const u8 button = event.gbutton.button;
-        if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
-            l3_down = down;
-        } else if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
-            r3_down = down;
+        if (button == SDL_GAMEPAD_BUTTON_BACK) {
+            back_down = down;
+            if (down) {
+                if (combo_since.load() == 0) {
+                    combo_since = NowNs();
+                }
+            } else {
+                combo_since = 0;
+            }
         }
-        if (l3_down && r3_down) {
-            if (down && is_open) {
-                SetOpen(false);
-                return true;
-            }
-            if (down && l3r3_since.load() == 0) {
-                l3r3_since = NowNs(); // the game sees the press too (a fight goes on)
-            }
-        } else {
-            l3r3_since = 0;
+        if (down && button == SDL_GAMEPAD_BUTTON_GUIDE) {
+            SetOpen(!is_open);
+            return true;
         }
         if (!is_open) {
             return false;
@@ -863,15 +1257,15 @@ bool Visible() {
     static bool open_at_start = bb_env_on("BB_OVERLAY_OPEN");
     if (open_at_start && initialized) {
         open_at_start = false;
-        open_requested = true;
+        toggle_requested = true;
     }
-    if (const long long since = l3r3_since.load();
-        since != 0 && !menu_open && NowNs() - since >= OpenHoldMs * 1'000'000) {
-        l3r3_since = 0;
-        open_requested = true;
+    if (const long long since = combo_since.load();
+        since != 0 && NowNs() - since >= OpenHoldMs * 1'000'000) {
+        combo_since = 0;
+        toggle_requested = true;
     }
     const bool shader_progress = ShaderProgressShown();
-    return initialized && (menu_open || open_requested || prompt_active || banner_active ||
+    return initialized && (menu_open || toggle_requested || prompt_active || banner_active ||
                            trophy_active || BbSettings::Get().show_fps || shader_progress);
 }
 
@@ -915,8 +1309,8 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         return;
     }
     std::scoped_lock lock{imgui_mutex};
-    if (open_requested.exchange(false)) {
-        SetOpen(true);
+    if (toggle_requested.exchange(false)) {
+        SetOpen(!menu_open);
     }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize =ImVec2(float(extent.width), float(extent.height));

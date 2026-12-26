@@ -458,8 +458,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
-            if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-                !binding.is_target &&
+            // Soft-particle passes (Gintama Pass #9: 481 draws) bind the scene depth as both a
+            // read-only depth attachment and a sampled texture: sample the reduced depth proxy
+            // in DepthStencilReadOnlyOptimal so we never break the pass or resample D32S8 481x!
+            const auto& cur_regs = Regs();
+            const bool cur_stencil_write =
+                image.info.props.has_stencil && cur_regs.depth_control.stencil_enable &&
+                (cur_regs.stencil_ref_front.stencil_write_mask != 0 ||
+                 cur_regs.stencil_ref_back.stencil_write_mask != 0);
+            const bool depth_ro_target = sample_proxies && image.info.props.is_depth &&
+                                         binding.is_target &&
+                                         !cur_regs.depth_control.depth_write_enable &&
+                                         !cur_stencil_write;
+            if (binding_proxy_ok[binding_index] && !is_storage &&
+                !binding.force_general && (!binding.is_target || depth_ro_target) &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
@@ -642,8 +654,16 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
         const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
+        const auto& cur_regs = Regs();
+        const bool cur_stencil_write =
+            image.info.props.has_stencil && cur_regs.depth_control.stencil_enable &&
+            (cur_regs.stencil_ref_front.stencil_write_mask != 0 ||
+             cur_regs.stencil_ref_back.stencil_write_mask != 0);
+        const bool depth_ro_proxy = entry.proxy && image.info.props.is_depth &&
+                                    !cur_regs.depth_control.depth_write_enable &&
+                                    !cur_stencil_write;
         if (image.backing != entry.backing || image.binding.needs_rebind ||
-            image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
+            (image.binding.is_target && !depth_ro_proxy) || !texture_cache.IsUpToDate(entry.id) ||
             ((image.prompt_icon || image.prompt_atlas) && prompts->Active()) ||
             (entry.proxy ? !proxies_on ||
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,

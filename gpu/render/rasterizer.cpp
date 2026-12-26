@@ -358,13 +358,33 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     } after_display_pass;
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
-    if (camera_motion->Enabled() && regs.color_buffers[0] &&
-        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+    const VAddr cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const bool is_display_cb0 = cb0_addr != 0 && FrameCapture::IsDisplayBuffer(cb0_addr);
+    bool fire_display_boundary = false;
+    if (camera_motion->Enabled() && is_display_cb0) {
+        if (upscaler->IsGintama()) {
+            // Gintama Rumble writes its pre-post scene to a display buffer (Pass #13) before HDR
+            // post-processing (Pass #14..#61), then runs 70+ display+HUD draws in Pass #62
+            // (occasionally interleaved with scratch UI targets).
+            // Trigger exactly ONCE per frame:
+            //   - 3D frame: on the first display draw AFTER Pass #14 (GintamaPostSeen() == true).
+            //   - 2D/menu frame (no 3D depth): only when the display buffer address swaps.
+            if (camera_motion->Depth()) {
+                fire_display_boundary = upscaler->GintamaPostSeen();
+            } else {
+                fire_display_boundary = (cb0_addr != active_display_pass_addr);
+            }
+        } else {
+            fire_display_boundary = true;
+        }
+    }
+    if (fire_display_boundary) {
+        active_display_pass_addr = cb0_addr;
         after_display_pass.self = this;
         scene_started = false;
         DumpTracedInputs();
         DumpPassImages('p');
-        upscaler->OnDisplayPassStart(regs.color_buffers[0].Address());
+        upscaler->OnDisplayPassStart(cb0_addr);
         vbao->OnDisplayPass(cb_descs[0].first);
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (upscaler->OnFrameStart()) {

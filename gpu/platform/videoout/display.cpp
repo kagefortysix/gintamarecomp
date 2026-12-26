@@ -401,8 +401,8 @@ void Display::VblankThread(std::stop_token stop) {
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
     static const bool catch_up = bb_env_on("BB_PACE_CATCHUP");
     const auto period_now = [&] {
-        const int live = BbFrameRate::Limit();
-        const u32 fps = live > 0 ? u32(std::clamp(live, 30, 480)) : frame_limit;
+        const int ov = BbFrameRate::LiveLimitOverride();
+        const u32 fps = ov >= 0 ? (ov > 0 ? u32(std::clamp(ov, 30, 480)) : 0u) : frame_limit;
         return fps ? std::chrono::nanoseconds(1'000'000'000 / fps) : std::chrono::nanoseconds(0);
     };
     auto next_flip = std::chrono::steady_clock::now();
@@ -411,7 +411,9 @@ void Display::VblankThread(std::stop_token stop) {
     // With a frame limit or the uncapped presets a flip is shown as soon as it arrives (and its
     // slot allows), between vblanks, instead of at the next vblank.
     const auto immediate_flips = [&] {
-        return frame_limit != 0 || BbFrameRate::Limit() > 0 || EmulatorSettings.IsUncappedVblank();
+        const int ov = BbFrameRate::LiveLimitOverride();
+        const bool capped = ov >= 0 ? (ov > 0) : (frame_limit != 0);
+        return capped || EmulatorSettings.IsUncappedVblank();
     };
     const auto flip = [&](const Request& request, std::chrono::steady_clock::time_point now) {
         if (const auto frame_period = period_now(); frame_period.count()) {

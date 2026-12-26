@@ -94,9 +94,16 @@ public:
     /// holds now is the frame without its UI, post processing included (recording thread).
     void CaptureHudless(vk::Image color);
 
-    /// The game's display pass of `display` (recording thread): `color` (the scene's image) now
-    /// holds the frame with its UI. Records the generation if this frame's scene was captured.
-    void Interpolate(vk::Image color, VAddr display);
+    /// The game's display pass of `display` (recording thread): `color` (the scene's image, or
+    /// the composited display image when `external_color` is true) now holds the frame with its
+    /// UI. Records the generation if this frame's scene was captured.
+    void Interpolate(vk::Image color, VAddr display, bool external_color = false,
+                     u32 external_width = 0, u32 external_height = 0,
+                     vk::Format external_format = vk::Format::eUndefined);
+
+    /// Drops cached VkImageViews for external/UI color images before those images are destroyed
+    /// or resized, preventing stale view reuse on recycled Vulkan image handles.
+    void InvalidateColorViews();
 
     /// Presenter: the frames generated before the last real one of `display` (General layout,
     /// the scene's format and size), oldest first; how many (0 when none). They are used once.
@@ -213,9 +220,13 @@ private:
         return inputs[in_slot];
     }
     bool hudless_ready = false; ///< taken for the captured scene
-    vk::Image color_viewed{};
-    vk::Format color_view_format{};
-    vk::UniqueImageView color_view;
+    struct CachedColorView {
+        vk::Image image{};
+        vk::Format format{};
+        vk::UniqueImageView view;
+    };
+    std::array<CachedColorView, 4> color_views{};
+    u32 color_view_next = 0;
 
     struct Target {
         VideoCore::HostImage image;

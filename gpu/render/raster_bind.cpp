@@ -333,9 +333,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
     sampler_lod_bias = 0.0f;
     pipeline_is_compute = pipeline->IsCompute();
+    const int min_bias_mrt = upscaler->IsGintama() ? 4 : 5;
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
-                      0xff) >= 5) {
+                      0xff) >= min_bias_mrt) {
         sampler_lod_bias = upscaler->SceneMipBias();
         static float reported = 0.0f;
         if (sampler_lod_bias != reported) {
@@ -952,8 +953,13 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
                                  const Shader::Info& stage, u32 slot, Shader::PushData& push_data,
                                  u64 alignment) {
     const VAddr address = vsharp.base_address;
-    if (vsharp.GetSize() == 864 && gbuffer_draw && memory->IsValidGpuMapping(address, 0)) {
-        camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // the main camera
+    if (gbuffer_draw && address != 0 && memory->IsValidGpuMapping(address, 0)) {
+        if (vsharp.GetSize() == 864 && memory->ClampRangeSize(address, 864) == 864) {
+            camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // Bloodborne camera
+        } else if (vsharp.GetSize() == 448 && upscaler->IsGintama() &&
+                   memory->ClampRangeSize(address, 448) == 448) {
+            camera_motion->OnGintamaConstants(reinterpret_cast<const float*>(address));
+        }
     }
     if (FrameCapture::Active()) {
         const bool mapped = address != 0 && memory->IsValidGpuMapping(address, 0);
@@ -1071,9 +1077,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else if (const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, index) : nullptr) {
             // Copied into the constant ring by the GPU command thread (read-only).
             if (!desc.IsSpecial()) {
-                if (ring->size == 864 && gbuffer_draw &&
+                if (gbuffer_draw && ring->address != 0 &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
-                    camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
+                    if (ring->size == 864 && memory->ClampRangeSize(ring->address, 864) == 864) {
+                        camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
+                    } else if (ring->size == 448 && upscaler->IsGintama() &&
+                               memory->ClampRangeSize(ring->address, 448) == 448) {
+                        camera_motion->OnGintamaConstants(reinterpret_cast<const float*>(ring->address));
+                    }
+                }
+                if (FrameCapture::Active() && ring->address != 0 && ring->size != 0 &&
+                    memory->IsValidGpuMapping(ring->address, 0)) {
+                    FrameCapture::Buffer(stage.pgm_hash, binding.buffer, ring->address,
+                                         reinterpret_cast<const void*>(ring->address),
+                                         memory->ClampRangeSize(ring->address, ring->size));
                 }
                 push_data.AddOffset(binding.buffer, 0);
             }

@@ -31,7 +31,7 @@
 
 | Library | Source Repository / Website | License | Usage |
 |---|---|---|---|
-| **Dear ImGui** | https://github.com/ocornut/imgui | MIT | Native Pre-Launch UI and in-game `[Insert]` / `L3+R3` settings overlay (`gpu/third_party/imgui`). |
+| **Dear ImGui** | https://github.com/ocornut/imgui | MIT | Native Pre-Launch UI and in-game `[Insert]` / `Hold Select` settings overlay (`gpu/third_party/imgui`). |
 | **SDL3** | https://github.com/libsdl-org/SDL | zlib | Cross-platform window management, keyboard/mouse/gamepad input, and audio output. |
 | **FFmpeg** | https://ffmpeg.org/ | LGPL-2.1+ / GPL-2.0+ | Video/audio decoding (`libSceAvPlayer`) and Pre-Launch UI artwork loading. |
 | **LibAtrac9** | https://github.com/Thealexbarney/LibAtrac9 | MIT | PlayStation ATRAC9 audio decoding (`third_party/LibAtrac9`). |

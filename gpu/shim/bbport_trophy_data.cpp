@@ -219,7 +219,7 @@ std::optional<std::vector<std::uint8_t>> ParseKey(std::string_view hex) {
 
 std::vector<Trophy> FallbackTrophiesFor(std::string_view np_comm_id, std::string_view title_id) {
     const bool is_gintama = (np_comm_id == "NPWR13340_00" || np_comm_id == "NPWR13339_00" ||
-                             title_id == "CUSA08278" || title_id == "CUSA08279");
+                             title_id == "CUSA08201" || title_id == "CUSA08278" || title_id == "CUSA08279");
     if (!is_gintama) {
         return {};
     }

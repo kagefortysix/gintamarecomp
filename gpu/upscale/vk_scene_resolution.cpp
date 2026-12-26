@@ -716,21 +716,39 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info) {
+                                               const VideoCore::ImageViewInfo& info,
+                                               bool read_only) {
     auto& original = *lookup(id, 0);
     auto& e = Get(id, info.range.base.level);
     const bool depth = original.info.props.is_depth;
-    const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                              : vk::ImageLayout::eColorAttachmentOptimal;
+    const auto layout = depth
+                            ? (read_only
+                                   ? ((original.aspect_mask & vk::ImageAspectFlagBits::eStencil)
+                                          ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                          : vk::ImageLayout::eDepthReadOnlyOptimal)
+                                   : vk::ImageLayout::eDepthStencilAttachmentOptimal)
+                            : vk::ImageLayout::eColorAttachmentOptimal;
     // Consecutive draws can stay in the same render pass.
     if (e.layout != layout) {
-        Transition(e, original.aspect_mask, layout,
-            depth ? vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests
-                  : vk::PipelineStageFlags2(vk::PipelineStageFlagBits2::eColorAttachmentOutput),
-            depth ? vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite
-                  : vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
+        const auto dst_stage =
+            depth ? (read_only ? (vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                  vk::PipelineStageFlagBits2::eLateFragmentTests |
+                                  vk::PipelineStageFlagBits2::eFragmentShader)
+                               : (vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                  vk::PipelineStageFlagBits2::eLateFragmentTests))
+                  : vk::PipelineStageFlags2(vk::PipelineStageFlagBits2::eColorAttachmentOutput);
+        const auto dst_access =
+            depth ? (read_only ? (vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                  vk::AccessFlagBits2::eShaderSampledRead)
+                               : (vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                  vk::AccessFlagBits2::eDepthStencilAttachmentWrite))
+                  : (vk::AccessFlagBits2::eColorAttachmentRead |
+                     vk::AccessFlagBits2::eColorAttachmentWrite);
+        Transition(e, original.aspect_mask, layout, dst_stage, dst_access);
     }
-    e.state.ProxyWrite();
+    if (!read_only) {
+        e.state.ProxyWrite();
+    }
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
@@ -749,13 +767,28 @@ bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 le
 }
 vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level) {
     auto& e = *entries.find(Key(image.image_uid, level))->second;
-    constexpr auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    const bool depth_ro_target = image.info.props.is_depth && image.binding.is_target;
+    const auto layout = depth_ro_target
+                            ? ((image.aspect_mask & vk::ImageAspectFlagBits::eStencil)
+                                   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                   : vk::ImageLayout::eDepthReadOnlyOptimal)
+                            : vk::ImageLayout::eShaderReadOnlyOptimal;
     if (e.layout != layout) {
-        Transition(e, image.aspect_mask, layout,
-                   vk::PipelineStageFlagBits2::eVertexShader |
-                       vk::PipelineStageFlagBits2::eFragmentShader |
-                       vk::PipelineStageFlagBits2::eComputeShader,
-                   vk::AccessFlagBits2::eShaderSampledRead);
+        const auto dst_stage =
+            depth_ro_target
+                ? (vk::PipelineStageFlagBits2::eVertexShader |
+                   vk::PipelineStageFlagBits2::eFragmentShader |
+                   vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                   vk::PipelineStageFlagBits2::eLateFragmentTests)
+                : (vk::PipelineStageFlagBits2::eVertexShader |
+                   vk::PipelineStageFlagBits2::eFragmentShader |
+                   vk::PipelineStageFlagBits2::eComputeShader);
+        const auto dst_access =
+            depth_ro_target
+                ? (vk::AccessFlagBits2::eShaderSampledRead |
+                   vk::AccessFlagBits2::eDepthStencilAttachmentRead)
+                : vk::AccessFlagBits2(vk::AccessFlagBits2::eShaderSampledRead);
+        Transition(e, image.aspect_mask, layout, dst_stage, dst_access);
     }
     return layout;
 }

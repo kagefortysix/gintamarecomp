@@ -67,11 +67,13 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                         : dlss->Problem();
         BbSettings::ConfigureDlssSupport(dlss && dlss->Available(), problem.c_str());
     }
-    // Available unless BB_UPSCALER=none; non-Bloodborne games use presenter-level FSR 1 / RCAS
-    // unless a game-specific BB_UPSCALE_BEFORE_CS shader hash is provided.
+    // Available unless BB_UPSCALER=none; unsupported non-Bloodborne games use presenter-level
+    // FSR 1 / RCAS unless a game-specific BB_UPSCALE_BEFORE_CS shader hash is provided.
     const char* env = bb_env("BB_UPSCALER");
+    is_gintama = Game::Active() && Game::Active()->name &&
+                 std::strcmp(Game::Active()->name, "Gintama Rumble") == 0;
     const bool is_non_bb = Game::Active() && Game::Active()->name &&
-                           std::strcmp(Game::Active()->name, "Bloodborne") != 0;
+                           std::strcmp(Game::Active()->name, "Bloodborne") != 0 && !is_gintama;
     const bool has_custom_trigger = bb_env("BB_UPSCALE_BEFORE_CS") && bb_env("BB_UPSCALE_BEFORE_CS")[0];
     enabled = !(env && std::strcmp(env, "none") == 0) && (!is_non_bb || has_custom_trigger);
     if (const char* hash = bb_env("BB_UPSCALE_BEFORE_CS")) {
@@ -285,8 +287,10 @@ bool TemporalUpscaler::OnFrameStart() {
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (!scaled_session) {
-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
-                                                        {target_width, target_height}));
+        scene_targets.SetSize(
+            is_gintama && !active
+                ? SceneResolution::Size{1920, 1080}
+                : SceneResolution::ForPreset(active ? preset : 0, {target_width, target_height}));
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
     } else if (hybrid) {
@@ -366,6 +370,8 @@ bool TemporalUpscaler::OnFrameStart() {
     snapshot_taken = false;
     opaque_valid = false;
     mask_ready = false;
+    gintama_post_seen = false;
+    display_initialized = 0;
     // Halton(2, 3); the menu or toggle 1 << 25 disables it.
     if (!jitter_on) {
         jitter = {};
@@ -556,7 +562,7 @@ void TemporalUpscaler::Run() {
         info.frameTimeMilliseconds = frame_ms;
         info.preExposure = 1.0f;
         info.cameraNear = camera_motion.Near();
-        info.cameraFar = 3000.0f;
+        info.cameraFar = camera_motion.Far();
         info.cameraVerticalFovRadians = camera_motion.VerticalFov();
         info.viewSpaceToMeters = 1.0f;
         // RCAS strength 0..1 (menu, BB_FSR_SHARPNESS); jitter at 1:1 softens the image slightly.
@@ -696,6 +702,9 @@ float TemporalUpscaler::SceneMipBias() const {
 }
 
 bool TemporalUpscaler::Scaled() const {
+    if (is_gintama) {
+        return Active();
+    }
     // FSR 1 upscales the finished frame: the game's post runs at the scene size at 1080p too.
     return scaled_session || target_width != 1920 || target_height != 1080 ||
            BbSettings::IsSpatial(BbSettings::Get().upscaler);
@@ -728,7 +737,9 @@ void TemporalUpscaler::RunScaled() {
         return;
     }
     EnsureUiResources(ow, oh, color.info.pixel_format, depth.info.pixel_format);
-    PrepareUiDepth(camera_motion.Depth());
+    if (!is_gintama) {
+        PrepareUiDepth(camera_motion.Depth());
+    }
     const auto depth_format = depth.info.pixel_format;
     // Views kept across frames: FSR 4 registers images by view in a registry of eight.
     vk::Image depth_image = depth.GetImage(), color_image = color.GetImage();
@@ -1022,7 +1033,7 @@ void TemporalUpscaler::RunScaled() {
     info.frameTimeMilliseconds = frame_ms;
     info.preExposure = 1.0f;
     info.cameraNear = camera_motion.Near();
-    info.cameraFar = 3000.0f;
+    info.cameraFar = camera_motion.Far();
     info.cameraVerticalFovRadians = camera_motion.VerticalFov();
     info.viewSpaceToMeters = 1.0f;
     info.sharpness = std::min(settings.sharpness.load(), 1.0f);

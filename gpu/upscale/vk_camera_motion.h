@@ -75,6 +75,7 @@ public:
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;
+    [[nodiscard]] float Far() const noexcept;
     /// The camera in the world: its position and its right, up and forward axes (the view to
     /// world matrix's columns; forward the way it looks).
     void CameraVectors(float position[3], float up[3], float right[3], float forward[3]) const noexcept;
@@ -95,6 +96,9 @@ public:
 
     /// A bound constant buffer of 864 bytes: checks the scene constant signature.
     void OnConstants(const float* data);
+
+    /// Gintama Rumble (Tamsoft engine): 448-byte camera constant buffer in the 4-MRT scene pass.
+    void OnGintamaConstants(const float* data);
 
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
     /// `x_sign`/`y_sign`: signs of the G-buffer pass's viewport x/y scale (window = ndc * scale +
@@ -122,6 +126,7 @@ private:
     Runtime& runtime;
     bool debug_overlay = false;
     bool for_upscaler = false;
+    bool is_gintama = false;
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;

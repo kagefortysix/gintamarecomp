@@ -265,7 +265,8 @@ target_include_directories(bbgpu PRIVATE . shim layer games cp ${SHADER_INCLUDE}
 if (WIN32)
     target_include_directories(bbgpu PUBLIC platform/win32/include)
 endif()
-target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
+set(GINTAMA_VERSION "v0.1" CACHE STRING "Release version displayed in the Gintama launcher")
+target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG GINTAMA_APP_VERSION="${GINTAMA_VERSION}")
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Loaded with bb-probe at startup (DT_NEEDED, never dlopen): thread_local access without a
 # TLS descriptor call (_dl_tlsdesc_return was ~2% of the draw recording thread).
@@ -303,7 +304,7 @@ if (WIN32)
     set_target_properties(gintama PROPERTIES C_STANDARD 11 C_EXTENSIONS ON OUTPUT_NAME "gintama")
     target_include_directories(gintama PRIVATE .. ../src)
     target_compile_options(gintama PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra>)
-    target_link_libraries(gintama PRIVATE bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm onecore
+    target_link_libraries(gintama PRIVATE bbgpu bbatrac9 pthread ws2_32 bcrypt dbghelp winmm onecore winhttp
         ${Vulkan_LIBRARIES})
     # Plain -l names in the packages' CMake files (Zydis: Zycore) are found in the sysroot.
     foreach(root ${CMAKE_FIND_ROOT_PATH})

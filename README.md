@@ -2,7 +2,7 @@
 
 Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble / Gintama Ranbu (銀魂乱舞)** targeting **Windows x64** and **Linux x64**, built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**.
 
-> **Legal Notice:** This repository contains **zero** copyrighted game assets, executables, PRX modules, encryption keys, or Sony PlayStation firmware files. You must supply your own legally dumped, decrypted copy of **Gintama Rumble** (`CUSA08278` Japan or `CUSA08279` Asia/English/Korean).
+> **Legal Notice:** This repository contains **zero** copyrighted game assets, executables, PRX modules, encryption keys, or Sony PlayStation firmware files. You must supply your own legally dumped, decrypted copy of **Gintama Rumble** (`CUSA08201` Japan AV Edition, `CUSA08278` Asia/English, or `CUSA08279` Asia).
 
 ---
 
@@ -10,8 +10,9 @@ Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble
 
 | Title ID | Region | Status |
 |---|---|---|
-| `CUSA08279` | Asia (English / Chinese / Korean) | Playable (intro, tutorial, menus, gameplay, audio, saves, trophies & prompt switching verified) |
-| `CUSA08278` | Japan (銀魂乱舞) | Profile & Title ID supported (community testing welcome) |
+| `CUSA08279` | Asia (Chinese / English / Korean) | Playable (intro, tutorial, menus, gameplay, audio, saves, trophies & prompt switching verified) |
+| `CUSA08278` | Asia (English) | Playable (gameplay, 60 FPS, keyboard/Xbox prompts & subtitles verified) |
+| `CUSA08201` | Japan (銀魂乱舞 AV EDITION) | Supported (imports, linking, JP font prompts & trophies verified) |
 
 ---
 
@@ -25,12 +26,12 @@ Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble
 * **Built-in Native Pre-Launch UI (`SDL3 + Dear ImGui`):**
   * Opens automatically when launching `gintama.exe` / `gintama` (skip directly to gameplay with `--play`).
   * **Game Tab:** OS folder picker (`Browse...`), live `param.sfo` detection for `CUSA08278` & `CUSA08279`, dynamic artwork preview, user data/cache path, console language, and player name.
-  * **Graphics Tab:** GPU selection, monitor selection, Windowed / Borderless Fullscreen, Resolution presets (`720p`–`4K`), FPS limit, Anisotropic Filtering, FSR 1.0 / RCAS sharpening, Low Latency, Fast Boot (`BB_LAYER_MEMORY=0`), and FPS overlay.
+  * **Graphics Tab:** GPU selection, monitor selection, Windowed / Borderless Fullscreen, Resolution presets (`720p`–`4K`), FPS limit, Anisotropic Filtering, **AMD FSR 3.1 (Temporal) / FSR 4 / DLSS / FSR 1.0 + Frame Generation**, RCAS sharpening, AMD Anti-Lag 2 / NVIDIA Reflex, Fast Boot (`BB_LAYER_MEMORY=0`), and FPS overlay.
   * **Controls Tab:** Interactive remapping for all 24 PS4 inputs (*click → press key/mouse button*), **Gintama Musou** (`WASD + J/K/L/I/U/O`) and **Mouse + WASD** presets, Mouse Look toggle, stick deadzone, SDL3 gamepad detection, and **In-Game Button Prompt Style** (**Auto / PlayStation / Xbox / Keyboard & Mouse**).
   * **Saves Tab:** Automatic save slot detection, one-click atomic backups, restore with confirmation modal, and safe save folder import (with mandatory pre-overwrite backup).
   * **Trophies Tab:** Built-in metadata for all **50 Gintama Rumble trophies** (1 Platinum, 3 Gold, 6 Silver, 40 Bronze), official PNG icons extracted from your game's `trophy00.trp`, live unlock tracking, plus optional `TROP.XML` import & PS4 trophy key decryption.
   * **Audio & Advanced Tab:** Audio toggle, debug logging, CPU check toggle, and Reset to Default.
-  * Press **`Insert`** (or hold **`L3 + R3`**) in-game for the live settings & button prompt overlay.
+  * Press **`Insert`** (or **hold `Select`** / press **Home/Guide** on gamepad) in-game for the live settings & button prompt overlay.
 * **In-Game Button Prompt Replacement:**
   * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) and replaces the 21 PS4 button glyphs with **Xbox** or **Keyboard & Mouse** icons on the fly.
 * **Gintama Rumble Runtime Extensions & Audio:**

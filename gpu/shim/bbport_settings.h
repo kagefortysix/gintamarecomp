@@ -265,6 +265,8 @@ int RenderPreset();
 bool ResolutionNeedsRestart();
 /// Writes the file (menu changes).
 void Save();
+/// Updates or appends a single key in the active ini file (used to sync launcher keys from in-game overlay).
+void WriteKey(const char* key, const char* value);
 
 /// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
 float PresetScale(int preset);

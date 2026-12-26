@@ -234,65 +234,90 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     const auto& image = texture_cache.GetImage(color);
     const VAddr address = image.info.guest_address;
     if (!FrameCapture::IsDisplayBuffer(address)) {
-        display_redirect = false;
+        // Gintama Rumble can render to scratch targets in the middle of Pass #62 HUD draws;
+        // keep display_redirect active until the next frame starts.
+        if (!is_gintama) {
+            display_redirect = false;
+        }
         return false;
     }
-    std::scoped_lock lock{display_mutex};
-    auto& display = displays[address];
+    if (is_gintama && display_redirect && gintama_display_addr != 0 &&
+        address != gintama_display_addr) {
+        return false;
+    }
+    std::unique_lock lock{display_mutex};
+    auto* display = &displays[address];
     if (!display_redirect) {
-        display.valid = false; // not upscaled: the presenter shows the guest buffer
+        display->valid = false; // not upscaled: the presenter shows the guest buffer
         return false;
     }
-    if (!display.image || display.format != image.info.pixel_format ||
-        display.width != ui_width || display.height != ui_height) {
+    if (!display->image || display->format != image.info.pixel_format ||
+        display->width != ui_width || display->height != ui_height) {
         const auto device = instance.GetDevice();
+        if (frame_generation) {
+            lock.unlock();
+            frame_generation->InvalidateColorViews();
+            lock.lock();
+            display = &displays[address];
+        }
         scheduler.Finish();
-        display.views.clear();
+        display->views.clear();
         std::printf("Display: host buffer %ux%u (live)\n", ui_width, ui_height);
-        display.format = image.info.pixel_format;
-        display.width = ui_width;
-        display.height = ui_height;
-        display.image = VideoCore::HostImage(device, instance.GetAllocator());
-        display.image.Create(vk::ImageCreateInfo{
+        display->format = image.info.pixel_format;
+        display->width = ui_width;
+        display->height = ui_height;
+        display->image = VideoCore::HostImage(device, instance.GetAllocator());
+        vk::ImageUsageFlags disp_usage = vk::ImageUsageFlagBits::eColorAttachment |
+                                         vk::ImageUsageFlagBits::eSampled |
+                                         vk::ImageUsageFlagBits::eTransferSrc;
+        if (is_gintama) {
+            const auto props = instance.GetPhysicalDevice().getFormatProperties(display->format);
+            if (props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) {
+                disp_usage |= vk::ImageUsageFlagBits::eStorage;
+            }
+        }
+        display->image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat,
             .imageType = vk::ImageType::e2D,
-            .format = display.format,
+            .format = display->format,
             .extent = {ui_width, ui_height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
-                     vk::ImageUsageFlagBits::eTransferSrc,
+            .usage = disp_usage,
             .initialLayout = vk::ImageLayout::eUndefined,
         });
-        display.views.clear();
+        display->views.clear();
     }
-    scheduler.EndRendering();
-    const vk::ImageMemoryBarrier2 b{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eNone,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        // The guest render pass uses LOAD, even for a full-screen display copy.
-        // Its attachment load must wait for this layout transition as well.
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
-                         vk::AccessFlagBits2::eColorAttachmentWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = vk::Image(display.image),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    scheduler.Record([b](vk::CommandBuffer cmd) {
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
-    });
-    display.valid = true;
-    target = {Mirror(vk::Image(display.image), display.views, view_info.format, {}),
+    if (address != display_initialized) {
+        display_initialized = address;
+        scheduler.EndRendering();
+        const vk::ImageMemoryBarrier2 b{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            // The guest render pass uses LOAD, even for a full-screen display copy.
+            // Its attachment load must wait for this layout transition as well.
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                             vk::AccessFlagBits2::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(display->image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        scheduler.Record([b](vk::CommandBuffer cmd) {
+            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        });
+    }
+    display->valid = true;
+    target = {Mirror(vk::Image(display->image), display->views, view_info.format, {}),
               vk::ImageLayout::eGeneral, ui_width, ui_height};
     return true;
 }
 
 bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
-    if (!ui_phase || depth != ui_depth) {
+    if (is_gintama || !ui_phase || depth != ui_depth) {
         return false;
     }
     target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, true};
@@ -352,7 +377,7 @@ void TemporalUpscaler::CaptureFrameGenScene(vk::Image depth_image, vk::Format de
         .jitter_y = sign * jitter[1],
         .frame_ms = frame_ms,
         .camera_near = camera_motion.Near(),
-        .camera_far = 3000.0f,
+        .camera_far = camera_motion.Far(),
         .vertical_fov = camera_motion.VerticalFov(),
         .reset = frame_reset,
         .camera_position = {},
@@ -397,10 +422,38 @@ void TemporalUpscaler::OnDisplayPassStart(VAddr address) {
             }
         }
     }
+    if (is_gintama) {
+        gintama_display_addr = address;
+    }
     if (frame_generation && ui_phase && ui_image) {
-        // After the display pass's draw (RunPendingInterpolation): it reads the same image.
-        pending_interpolation = vk::Image(ui_image);
-        pending_display = address;
+        if (is_gintama) {
+            // Gintama draws all 2D HUD onto the display buffer during Pass #62 (70+ draws).
+            // Capture the upscaled 3D scene as hudless now; interpolate on DisplayOverride once
+            // all HUD draws into display.image have finished. Store pending_fg per display buffer
+            // so triple-buffering never overwrites a pending flip's flag.
+            const bool fg_wanted = frame_generation->Wanted();
+            if (!hudless_taken && fg_wanted) {
+                hudless_taken = true;
+                frame_generation->CaptureHudless(vk::Image(ui_image));
+            }
+            {
+                std::scoped_lock lock{display_mutex};
+                displays[address].pending_fg = fg_wanted;
+                gintama_captured_display = fg_wanted ? address : 0;
+            }
+            pending_display = address;
+            pending_interpolation = vk::Image{};
+        } else {
+            // After the display pass's draw (RunPendingInterpolation): it reads the same image.
+            pending_interpolation = vk::Image(ui_image);
+            pending_display = address;
+        }
+    } else if (is_gintama) {
+        std::scoped_lock lock{display_mutex};
+        displays[address].pending_fg = false;
+        if (gintama_captured_display == address) {
+            gintama_captured_display = 0;
+        }
     }
 }
 
@@ -417,12 +470,28 @@ void TemporalUpscaler::RunPendingInterpolation() {
 }
 
 bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
-    std::scoped_lock lock{display_mutex};
-    const auto it = displays.find(address);
-    if (it == displays.end() || !it->second.valid) {
-        return false;
+    vk::Image gintama_fg_image{};
+    {
+        std::scoped_lock lock{display_mutex};
+        const auto it = displays.find(address);
+        if (it == displays.end() || !it->second.valid) {
+            return false;
+        }
+        display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
+        if (is_gintama && it->second.pending_fg) {
+            it->second.pending_fg = false;
+            // Only interpolate if this display buffer still owns FrameGeneration's captured scene,
+            // preventing a delayed flip from consuming a newer frame's depth/motion/camera.
+            if (gintama_captured_display == address) {
+                gintama_captured_display = 0;
+                gintama_fg_image = display.image;
+            }
+        }
     }
-    display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
+    if (gintama_fg_image && frame_generation) {
+        frame_generation->Interpolate(gintama_fg_image, address, true,
+                                      display.width, display.height, display.format);
+    }
     if (PresentDumpDue()) {
         DumpPresented(display.image, display.width, display.height, display.format);
     }

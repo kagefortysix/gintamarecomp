@@ -183,16 +183,32 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     } else {
         db_desc.first = {};
     }
-    // bbport: the G-buffer pass (5+ color targets) holds the scene depth, and its constants the
-    // main camera (shadow passes bind the same layout with the light's camera).
-    gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
+    // bbport: the G-buffer pass (5+ color targets in Bloodborne, 4+ in Gintama Rumble) holds the
+    // scene depth, and its constants the main camera (shadow passes bind the light's camera).
+    const int min_gbuffer_mrt = upscaler->IsGintama() ? 4 : 5;
+    gbuffer_draw =
+        camera_motion->Enabled() && std::popcount(key.mrt_mask) >= min_gbuffer_mrt && db_desc.first;
     if (gbuffer_draw) {
+        if (upscaler->IsGintama() && !camera_motion->Depth() &&
+            scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) {
+            upscaler->OnGintamaSceneStart();
+        }
         const auto& vp = regs.viewports[0];
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
     }
     if (upscaler->Enabled() && cb_descs[0].first) {
         upscaler->OnColorTarget(cb_descs[0].first);
+        if (upscaler->IsGintama() && camera_motion->Depth() &&
+            std::popcount(key.mrt_mask) == 1) {
+            const auto& color = texture_cache.GetImage(cb_descs[0].first);
+            const auto& depth = texture_cache.GetImage(camera_motion->Depth());
+            if (color.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+                color.info.size.width == depth.info.size.width &&
+                color.info.size.height == depth.info.size.height) {
+                upscaler->OnGintamaHdrPass();
+            }
+        }
     }
     // bbport: scene color: a full-size RGBA16F target drawn with the scene depth.
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
@@ -555,7 +571,12 @@ void Rasterizer::BindDepthAttachment(RenderState& state, bool reduced, TargetRed
         attachment.stencil_clear = is_stencil_clear;
     }
     if (reduced) {
-        const auto target = scene_targets->Attachment(image_id, desc.view_info);
+        const bool stencil_write_any =
+            has_stencil && regs.depth_control.stencil_enable &&
+            (regs.stencil_ref_front.stencil_write_mask != 0 ||
+             regs.stencil_ref_back.stencil_write_mask != 0);
+        const bool depth_ro = !regs.depth_control.depth_write_enable && !stencil_write_any;
+        const auto target = scene_targets->Attachment(image_id, desc.view_info, depth_ro);
         attachment.image_view = target.view;
         attachment.image_layout = target.layout;
     }
@@ -653,7 +674,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     const auto& key = pipeline->GetGraphicsKey();
     // The G-buffer pass of an eligible scene starts the scene (reduced to the proxies from
     // here on).
-    if (std::popcount(key.mrt_mask & 0x7f) >= 5 && db_desc.first &&
+    const int min_scene_mrt = upscaler->IsGintama() ? 4 : 5;
+    if (std::popcount(key.mrt_mask & 0x7f) >= min_scene_mrt && db_desc.first &&
         scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) {
         scene_started = true;
     }

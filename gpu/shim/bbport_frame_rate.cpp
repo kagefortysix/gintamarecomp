@@ -69,7 +69,7 @@ struct alignas(64) Live {
 Live* live = nullptr;
 float model_turn_base = 0.0f;         ///< the game's own model_turn (its constant, read at start)
 int base_rate = 0;               /// the launched mode's rate (with BB_FPS_LIMIT)
-std::atomic<int> live_limit{0};
+std::atomic<int> live_limit{-1};
 
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
@@ -449,15 +449,28 @@ bool Unlocked() {
     return unlocked.load(std::memory_order_relaxed);
 }
 void SetLimit(int fps) {
-    live_limit.store(fps, std::memory_order_relaxed);
+    const int clamped = fps > 0 ? std::clamp(fps, 30, MaxRate) : 0;
+    live_limit.store(clamped, std::memory_order_relaxed);
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
-    const int rate = fps > 0 ? std::clamp(fps, 30, MaxRate) : base_rate;
+    const int rate = clamped > 0 ? clamped : base_rate;
     live->shortest = 1.0f / float(rate);
     std::printf("Frame rate: limit %d FPS (live)\n", rate);
 }
+void SetUncapped() {
+    live_limit.store(0, std::memory_order_relaxed);
+    if (!unlocked.load(std::memory_order_relaxed) || !live) {
+        return;
+    }
+    live->shortest = 1.0f / float(MaxRate);
+    std::printf("Frame rate: uncapped (up to %d FPS, live)\n", MaxRate);
+}
 int Limit() {
+    const int v = live_limit.load(std::memory_order_relaxed);
+    return v > 0 ? v : 0;
+}
+int LiveLimitOverride() {
     return live_limit.load(std::memory_order_relaxed);
 }
 } // namespace BbFrameRate

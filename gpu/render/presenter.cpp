@@ -224,7 +224,7 @@ Frame* Presenter::GetRenderFrame() {
 }
 
 void Presenter::ReleaseFrame(Frame* frame) {
-    if (frame == &blank_frame) {
+    if (!frame || frame == &blank_frame) {
         return;
     }
     {
@@ -662,6 +662,9 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
 }
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
+    if (!frame) {
+        return;
+    }
     BbTimeline::Note(BbTimeline::PresentBegin);
     const auto release = [&] {
         if (!is_reusing_frame) {

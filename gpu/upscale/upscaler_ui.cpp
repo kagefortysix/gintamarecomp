@@ -65,6 +65,9 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     ui_width = w;
     ui_height = h;
     if (new_color) {
+        if (frame_generation) {
+            frame_generation->InvalidateColorViews();
+        }
         ui_views.clear();
         ui_view.reset();
         ui_storage_view.reset();
