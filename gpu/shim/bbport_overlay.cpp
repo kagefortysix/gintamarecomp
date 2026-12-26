@@ -556,6 +556,16 @@ void GintamaMenu() {
             ImGui::EndCombo();
         }
 
+        RowBegin("Skill / DoF Blur");
+        Checkbox("##gindof", s.effects[BbSettings::EffectDof]);
+        ImGui::SameLine();
+        ImGui::TextDisabled("R2 skill & cutscenes");
+
+        RowBegin("Motion Blur");
+        Checkbox("##ginmb", s.effects[BbSettings::EffectMotionBlur]);
+        ImGui::SameLine();
+        ImGui::TextDisabled("Battle camera & attacks");
+
         RowBegin("Show FPS Counter");
         Checkbox("##showfps", s.show_fps);
         ImGui::SameLine();

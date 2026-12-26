@@ -69,10 +69,7 @@ public:
     [[nodiscard]] bool IsGintama() const noexcept {
         return is_gintama;
     }
-    void OnGintamaSceneStart() noexcept {
-        display_redirect = false;
-        gintama_post_seen = false;
-    }
+    void OnGintamaSceneStart();
     void OnGintamaHdrPass() noexcept {
         gintama_post_seen = true;
     }
@@ -351,6 +348,7 @@ private:
     /// Inputs of this frame's scaled run, for frame generation (CaptureFrameGenScene).
     void CaptureFrameGenScene(vk::Image depth_image, vk::Format depth_format, u32 w, u32 h, u32 ow,
                               u32 oh, float frame_ms, bool frame_reset);
+    void FlushPendingGintamaFrameGen(VAddr only_address);
     bool fsr4_failed = false;
     /// The FSR 4 model for this preset and output is still being built (#213): FSR 3.1 meanwhile.
     bool fsr4_waiting = false;

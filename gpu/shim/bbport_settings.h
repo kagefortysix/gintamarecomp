@@ -64,6 +64,9 @@ inline constexpr Effect Effects[] = {
     {"debug_menu", "Debug menu (requires font files)", "Debug menu (нужны файлы шрифтов)", false},
 };
 inline constexpr int EffectCount = int(sizeof(Effects) / sizeof(Effects[0]));
+/// Named indices into Effects[] for live post-process toggles.
+inline constexpr int EffectDof = 1;
+inline constexpr int EffectMotionBlur = 2;
 /// The game's own anti-aliasing effect (Effects index), derived from anti_aliasing.
 inline constexpr int GameAaEffect = 4;
 /// Anti-aliasing (anti_aliasing in bbport.ini): auto = the game's own without an upscaler, none

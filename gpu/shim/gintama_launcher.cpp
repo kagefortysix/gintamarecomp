@@ -473,6 +473,8 @@ struct LauncherState {
     int frame_gen_idx = 0;
     bool fast_memory = true;
     bool show_fps = false;
+    bool effect_dof = true;
+    bool effect_motion_blur = true;
 
     bool audio_enabled = true;
     int prompt_style_idx = 0; // 0=Auto, 1=PlayStation, 2=Xbox, 3=Keyboard
@@ -513,6 +515,8 @@ struct LauncherState {
         frame_gen_idx = 0;
         fast_memory = true;
         show_fps = false;
+        effect_dof = true;
+        effect_motion_blur = true;
         audio_enabled = true;
         prompt_style_idx = 0;
         mouse_look = false;
@@ -581,6 +585,8 @@ struct LauncherState {
                 for (int i = 0; i < kFrameGenCount; ++i) if (v == kFrameGenValues[i]) frame_gen_idx = i;
             } else if (k == "launcher.fast_memory") fast_memory = std::atoi(v.c_str()) != 0;
             else if (k == "show_fps") show_fps = std::atoi(v.c_str()) != 0;
+            else if (k == "effect_dof") effect_dof = std::atoi(v.c_str()) != 0;
+            else if (k == "effect_motion_blur") effect_motion_blur = std::atoi(v.c_str()) != 0;
             else if (k == "launcher.audio") audio_enabled = std::atoi(v.c_str()) != 0;
             else if (k == "button_prompts") {
                 for (int i = 0; i < kPromptStyleCount; ++i) if (v == kPromptStyleValues[i]) prompt_style_idx = i;
@@ -637,6 +643,8 @@ struct LauncherState {
         f << "texture_quality=" << kTexQualValues[tex_qual_idx] << "\n";
         f << "low_latency=" << kLowLatencyValues[low_latency_idx] << "\n";
         f << "show_fps=" << (show_fps ? 1 : 0) << "\n";
+        f << "effect_dof=" << (effect_dof ? 1 : 0) << "\n";
+        f << "effect_motion_blur=" << (effect_motion_blur ? 1 : 0) << "\n";
         f << "button_prompts=" << kPromptStyleValues[prompt_style_idx] << "\n";
         f << "mouse_look=" << (mouse_look ? 1 : 0) << "\n";
         for (int i = 0; i < kControlCount; ++i) f << "key." << kControls[i].ini_key << "=" << key_binds[i] << "\n";
@@ -2134,7 +2142,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             SDL_free(jids);
                         }
                         ImGui::Text("%s", gp_name.c_str());
-                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Overlay: Insert / Hold Select");
+                        ImGui::TextColored(ImVec4(0.86f, 0.87f, 0.90f, 0.95f), "Overlay: Insert / Hold Select / Home");
 
                         ImGui::TableSetColumnIndex(2);
                         ImGui::TextDisabled("GAME DATA");
@@ -2192,11 +2200,11 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
 
                         char gpu_line[256];
                         if (gpu.vram_gib > 0) {
-                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s (%d GB)   ·   %s", vtag,
+                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s (%d GB)   ·   Supported: %s", vtag,
                                           gpu.name.c_str(), gpu.vram_gib, caps.c_str());
                         } else {
-                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s   ·   %s", vtag, gpu.name.c_str(),
-                                          caps.c_str());
+                            std::snprintf(gpu_line, sizeof(gpu_line), "%s  |  %s   ·   Supported: %s", vtag,
+                                          gpu.name.c_str(), caps.c_str());
                         }
                         ImVec2 ts = ImGui::CalcTextSize(gpu_line);
                         dl->AddText(ImVec2(bp0.x + 14.0f, bp0.y + (bh - ts.y) * 0.5f),
@@ -2341,6 +2349,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::Checkbox("Fast Direct Memory Chunking (BB_LAYER_MEMORY=0, recommended for fast boot)",
                                     &st.fast_memory);
                     ImGui::Checkbox("Show FPS Counter Overlay", &st.show_fps);
+                    ImGui::Checkbox("Skill & Depth of Field Blur (R2 / Awakening / Cutscenes)", &st.effect_dof);
+                    ImGui::Checkbox("Motion Blur (Battle Camera & Attacks)", &st.effect_motion_blur);
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -2768,16 +2778,6 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     if (ImGui::BeginTable("##SysForm", 2, ImGuiTableFlags_SizingStretchProp)) {
                         ImGui::TableSetupColumn("L", ImGuiTableColumnFlags_WidthStretch, 0.44f);
                         ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch, 0.56f);
-
-                        ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0); FormRowLabel("Console Language");
-                        ImGui::TableSetColumnIndex(1);
-                        ImGui::SetNextItemWidth(-1.0f);
-                        if (ImGui::BeginCombo("##Lang", kLanguages[st.language_idx].label)) {
-                            for (int i = 0; i < kLangCount; ++i)
-                                if (ImGui::Selectable(kLanguages[i].label, i == st.language_idx)) st.language_idx = i;
-                            ImGui::EndCombo();
-                        }
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0); FormRowLabel("Player Name");

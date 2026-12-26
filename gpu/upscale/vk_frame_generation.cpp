@@ -676,10 +676,20 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display, bool external_
     if (!scene_captured || (!external_color && color != scene.color) || !color) {
         return;
     }
+    const auto formats_compatible = [](vk::Format a, vk::Format b) {
+        if (a == b) return true;
+        const auto norm = [](vk::Format f) {
+            if (f == vk::Format::eR8G8B8A8Srgb) return vk::Format::eR8G8B8A8Unorm;
+            if (f == vk::Format::eB8G8R8A8Srgb) return vk::Format::eB8G8R8A8Unorm;
+            return f;
+        };
+        return norm(a) == norm(b);
+    };
     if (external_color &&
         ((external_width != 0 &&
           (external_width != scene.width || external_height != scene.height)) ||
-         (external_format != vk::Format::eUndefined && external_format != scene.color_format))) {
+         (external_format != vk::Format::eUndefined &&
+          !formats_compatible(external_format, scene.color_format)))) {
         return;
     }
     const int provider = last_provider;
@@ -700,7 +710,7 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display, bool external_
     const bool reset = scene_reset;
     if (async && provider == BbSettings::FrameGenFsr3) {
         if (!reset) ++stat_ready;
-        InterpolateAsync(color, id, reset);
+        InterpolateAsync(color, display, id, reset);
         return;
     }
     {
@@ -711,6 +721,7 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display, bool external_
             // first frame after a reset has nothing before it to interpolate from.
             target.ready = i < count && !reset;
             target.frame = id;
+            target.display = display;
         }
         if (!reset) ++stat_ready;
     }
@@ -864,7 +875,7 @@ void FrameGeneration::RecordFsr(vk::Image color, u64 id, bool reset, Target& tar
     scheduler.Record([this, job](vk::CommandBuffer cmdbuf) mutable { RecordJob(cmdbuf, job); });
 }
 
-void FrameGeneration::InterpolateAsync(vk::Image color, u64 id, bool reset) {
+void FrameGeneration::InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset) {
     Inputs& in = In();
     // Copies of the frame and its motion vectors (both reused by the next frame), in this set.
     const auto ensure = [&](VideoCore::HostImage& image, vk::Format format, u32 w, u32 h,
@@ -948,6 +959,7 @@ void FrameGeneration::InterpolateAsync(vk::Image color, u64 id, bool reset) {
     {
         std::scoped_lock lock{targets_mutex};
         target->frame = id;
+        target->display = display;
         target->compute_value = job.value;
         target->ready = !reset;
     }
@@ -1169,13 +1181,15 @@ void FrameGeneration::RecordDlss(vk::Image color, u64 id, bool reset, u32 count)
 }
 
 u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>& out) {
-    (void)display;
     if (!Wanted()) {
         return 0;
     }
+    const auto matches_display = [display](const Target& t) {
+        return display == 0 || t.display == 0 || t.display == display;
+    };
     if (async && last_provider == BbSettings::FrameGenFsr3) {
-        // The newest generated frame, ready once the compute queue is done with it; with the
-        // display LUT this frame noted (the presenter applies it when it encodes the frame).
+        // The newest generated frame for this display, ready once the compute queue is done with
+        // it; with the display LUT this frame noted (the presenter applies it when it encodes it).
         vk::ImageView view{};
         vk::Sampler sampler{};
         vk::ImageLayout layout = vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -1191,17 +1205,20 @@ u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>
         Target* newest = nullptr;
         u32 index = 0;
         for (u32 i = 0; i < u32(targets.size()); ++i) {
-            if (targets[i].ready && (!newest || targets[i].frame > newest->frame)) {
+            if (targets[i].ready && matches_display(targets[i]) &&
+                (!newest || targets[i].frame > newest->frame)) {
                 newest = &targets[i];
                 index = i;
             }
         }
-        for (auto& t : targets) {
-            t.ready = false; // an older one not shown: never handed out, nothing to give back
-        }
         if (!newest) {
             ++stat_missed;
             return 0;
+        }
+        for (auto& t : targets) {
+            if (t.frame <= newest->frame) {
+                t.ready = false; // older/matched outputs consumed; keep newer display buffers intact
+            }
         }
         newest->handed = newest->frame;
         out[0] = {vk::Image(newest->image), *newest->view, newest->format, newest->width,
@@ -1216,10 +1233,14 @@ u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>
         return 1;
     }
     std::scoped_lock lock{targets_mutex};
+    if (!targets[0].ready || !matches_display(targets[0])) {
+        ++stat_missed;
+        return 0;
+    }
     u32 count = 0;
     for (u32 i = 0; i < MaxGenerated; ++i) {
         Target& t = targets[i];
-        if (!t.ready || t.frame != targets[0].frame) {
+        if (!t.ready || t.frame != targets[0].frame || !matches_display(t)) {
             break;
         }
         out[count++] = {vk::Image(t.image), *t.view, t.format, t.width, t.height, t.frame};

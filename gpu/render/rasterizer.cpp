@@ -9,6 +9,7 @@
 #include <string>
 #include <filesystem>
 #include "render/raster_internal.h"
+#include "bbport_settings.h"
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
@@ -523,6 +524,74 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!bound) {
         read_draw = {};
         return;
+    }
+    // Gintama Rumble: live bypass for Skill/Bokeh DoF blur (#41/#42/#53) and Motion Blur (#4/#5)
+    // across all Title IDs (CUSA08201 / CUSA08278 / CUSA08279). Copies the sharp HDR scene
+    // input straight into color0 (preserving both native targets and FSR scene proxies).
+    if (upscaler->IsGintama() && cb_descs[0].first) {
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ps) {
+            const u64 ps_hash = ps->pgm_hash;
+            const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+            const VideoCore::ImageId dst_id = cb_descs[0].first;
+            auto& dst = texture_cache.GetImage(dst_id);
+            const auto& settings = BbSettings::Get();
+            const bool is_fullres_bokeh_dof =
+                vs_hash == 0x0000000005bd2a00ull &&
+                dst.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+                dst.info.size.width >= 1920 && dst.info.size.height >= 1080;
+            const bool bypass_dof =
+                !settings.effects[BbSettings::EffectDof].load(std::memory_order_relaxed) &&
+                (ps_hash == 0x00000000dbe8646bull || ps_hash == 0x00000000e95d3d96ull ||
+                 is_fullres_bokeh_dof ||
+                 (vs_hash == 0x00000000c58092f6ull && ps_hash == 0x0000000049615b1full));
+            const bool bypass_mb =
+                !settings.effects[BbSettings::EffectMotionBlur].load(std::memory_order_relaxed) &&
+                ps_hash == 0x000000008ea330d9ull;
+            if (bypass_dof || bypass_mb) {
+                VideoCore::ImageId src_id{};
+                for (const VideoCore::ImageId cand : bound_images) {
+                    if (!cand || cand == dst_id) continue;
+                    const auto& img = texture_cache.GetImage(cand);
+                    if (!img.info.props.is_depth && img.info.size == dst.info.size &&
+                        img.info.pixel_format == dst.info.pixel_format) {
+                        src_id = cand;
+                        break;
+                    }
+                }
+                if (src_id) {
+                    auto& src = texture_cache.GetImage(src_id);
+                    scheduler.EndRendering();
+                    if (!scene_targets->CopyProxy(src_id, dst_id)) {
+                        scene_targets->NativeAccess(src, vk::AccessFlagBits2::eTransferRead);
+                        scene_targets->NativeAccess(dst, vk::AccessFlagBits2::eTransferWrite);
+                        runtime.Transit(&src, vk::ImageLayout::eTransferSrcOptimal,
+                                        vk::PipelineStageFlagBits2::eTransfer,
+                                        vk::AccessFlagBits2::eTransferRead);
+                        runtime.Transit(&dst, vk::ImageLayout::eTransferDstOptimal,
+                                        vk::PipelineStageFlagBits2::eTransfer,
+                                        vk::AccessFlagBits2::eTransferWrite);
+                        runtime.FlushBarriers();
+                        const vk::ImageCopy region{
+                            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                            .extent = {dst.info.size.width, dst.info.size.height, 1},
+                        };
+                        scheduler.Record([src_img = src.GetImage(), dst_img = dst.GetImage(),
+                                          region](vk::CommandBuffer cmd) {
+                            cmd.copyImage(src_img, vk::ImageLayout::eTransferSrcOptimal, dst_img,
+                                          vk::ImageLayout::eTransferDstOptimal, region);
+                        });
+                        dst.usage.render_target = 1u;
+                        dst.flags |= VideoCore::ImageFlagBits::GpuModified;
+                        dst.flags &= ~VideoCore::ImageFlagBits::Dirty;
+                    }
+                    read_draw = {};
+                    ResetBindings(false);
+                    return;
+                }
+            }
+        }
     }
     // BB_EXP_EXTRA_BREAKS=N (experiment): the render pass ended before every Nth draw, to measure
     // what a break costs.

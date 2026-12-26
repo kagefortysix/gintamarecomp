@@ -267,17 +267,23 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         display->width = ui_width;
         display->height = ui_height;
         display->image = VideoCore::HostImage(device, instance.GetAllocator());
+        vk::ImageCreateFlags disp_flags = vk::ImageCreateFlagBits::eMutableFormat;
         vk::ImageUsageFlags disp_usage = vk::ImageUsageFlagBits::eColorAttachment |
                                          vk::ImageUsageFlagBits::eSampled |
                                          vk::ImageUsageFlagBits::eTransferSrc;
         if (is_gintama) {
-            const auto props = instance.GetPhysicalDevice().getFormatProperties(display->format);
+            disp_flags |= vk::ImageCreateFlagBits::eExtendedUsage;
+            const vk::Format storage_fmt =
+                display->format == vk::Format::eR8G8B8A8Srgb   ? vk::Format::eR8G8B8A8Unorm
+                : display->format == vk::Format::eB8G8R8A8Srgb ? vk::Format::eB8G8R8A8Unorm
+                                                               : display->format;
+            const auto props = instance.GetPhysicalDevice().getFormatProperties(storage_fmt);
             if (props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) {
                 disp_usage |= vk::ImageUsageFlagBits::eStorage;
             }
         }
         display->image.Create(vk::ImageCreateInfo{
-            .flags = vk::ImageCreateFlagBits::eMutableFormat,
+            .flags = disp_flags,
             .imageType = vk::ImageType::e2D,
             .format = display->format,
             .extent = {ui_width, ui_height, 1},
@@ -469,8 +475,46 @@ void TemporalUpscaler::RunPendingInterpolation() {
     }
 }
 
+void TemporalUpscaler::OnGintamaSceneStart() {
+    // Flush any pending Frame Generation for the just-finished frame's display buffer now,
+    // after all of its Pass #62 HUD draws have recorded into display.image and BEFORE the new
+    // frame overwrites FrameGeneration's captured depth/motion/camera/hudless inputs.
+    FlushPendingGintamaFrameGen(0);
+    display_redirect = false;
+    gintama_post_seen = false;
+}
+
+void TemporalUpscaler::FlushPendingGintamaFrameGen(VAddr only_address) {
+    if (!is_gintama || !frame_generation) {
+        return;
+    }
+    vk::Image fg_image{};
+    VAddr fg_addr = 0;
+    u32 fg_w = 0, fg_h = 0;
+    vk::Format fg_fmt = vk::Format::eUndefined;
+    {
+        std::scoped_lock lock{display_mutex};
+        const VAddr target_addr = only_address != 0 ? only_address : gintama_captured_display;
+        if (target_addr != 0 && gintama_captured_display == target_addr) {
+            const auto it = displays.find(target_addr);
+            if (it != displays.end() && it->second.valid && it->second.pending_fg &&
+                it->second.image) {
+                it->second.pending_fg = false;
+                gintama_captured_display = 0;
+                fg_image = vk::Image(it->second.image);
+                fg_addr = target_addr;
+                fg_w = it->second.width;
+                fg_h = it->second.height;
+                fg_fmt = it->second.format;
+            }
+        }
+    }
+    if (fg_image) {
+        frame_generation->Interpolate(fg_image, fg_addr, true, fg_w, fg_h, fg_fmt);
+    }
+}
+
 bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
-    vk::Image gintama_fg_image{};
     {
         std::scoped_lock lock{display_mutex};
         const auto it = displays.find(address);
@@ -478,20 +522,8 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
             return false;
         }
         display = {vk::Image(it->second.image), it->second.format, it->second.width, it->second.height};
-        if (is_gintama && it->second.pending_fg) {
-            it->second.pending_fg = false;
-            // Only interpolate if this display buffer still owns FrameGeneration's captured scene,
-            // preventing a delayed flip from consuming a newer frame's depth/motion/camera.
-            if (gintama_captured_display == address) {
-                gintama_captured_display = 0;
-                gintama_fg_image = display.image;
-            }
-        }
     }
-    if (gintama_fg_image && frame_generation) {
-        frame_generation->Interpolate(gintama_fg_image, address, true,
-                                      display.width, display.height, display.format);
-    }
+    FlushPendingGintamaFrameGen(address);
     if (PresentDumpDue()) {
         DumpPresented(display.image, display.width, display.height, display.format);
     }

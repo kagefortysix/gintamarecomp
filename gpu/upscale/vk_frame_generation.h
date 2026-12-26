@@ -164,7 +164,7 @@ private:
     vk::ImageView ColorView(vk::Image image, vk::Format format);
     void RecordFsr(vk::Image color, u64 id, bool reset, Target& target);
     /// Asynchronous FSR 3.1 (Interpolate): copies, submits the frame and queues a job.
-    void InterpolateAsync(vk::Image color, u64 id, bool reset);
+    void InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset);
     void WorkerLoop(std::stop_token stop);
     /// The worker is idle and the compute queue finished everything submitted (before a context
     /// or image the generation uses is destroyed).
@@ -234,6 +234,7 @@ private:
         vk::Format format{};
         u32 width = 0, height = 0;
         u64 frame = 0;
+        VAddr display = 0;
         bool ready = false;
         /// Asynchronous: written at `compute_value`; the frame ids it was last handed to the
         /// presenter for and given back for; its last reader (`release_semaphore` at
