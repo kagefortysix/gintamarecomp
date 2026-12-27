@@ -63,6 +63,16 @@ All three Title IDs have been **tested directly on Windows x64** (boot, menus, 3
 
 ---
 
+## System Requirements
+
+* **OS:** Windows 10 / 11 (64-bit) — *portable ZIP, no Python or Visual C++ installation required* (Linux x64 requires `python3` and system Vulkan/FFmpeg packages).
+* **CPU:** 64-bit x86-64 processor supporting **AVX, BMI1, MOVBE, LZCNT, POPCNT, and SSE4.2** (Intel 4th Gen Haswell / 2013+ or AMD Ryzen / Jaguar+).
+* **GPU:** **Vulkan 1.3+** capable GPU with up-to-date drivers (AMD / NVIDIA / Intel).
+* **RAM:** 8 GB minimum (16 GB recommended).
+* **Game Files:** Your own legally dumped, decrypted PS4 copy of *Gintama Rumble* (`CUSA08201`, `CUSA08278`, or `CUSA08279`).
+
+---
+
 ## Quick Start
 
 1. Download the latest release from **[GitHub Releases](https://github.com/kagefortysix/gintamarecomp/releases/latest)** (`gintamarecomp-win64-*.zip` for Windows or `gintamarecomp-linux-x64-*.tar.gz` for Linux) and extract it.
@@ -109,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\run_gintama.ps1 -Play -GameDir "D:\ps
 Package a portable Windows ZIP locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.1"
+powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.1.1"
 ```
 
 ### Linux x64
@@ -125,7 +135,7 @@ bash build.sh
 
 ### Manual GitHub Releases (CI)
 
-Builds for Windows x64 and Linux x64 can be triggered manually from **GitHub Actions → Build & Release (Manual)** (`.github/workflows/release.yml` uses `workflow_dispatch` only and never runs automatically on push).
+Builds for Windows x64 and Linux x64 can be triggered manually from **GitHub Actions → Build & Release** (`.github/workflows/release.yml` uses `workflow_dispatch` only and never runs automatically on push).
 
 ---
 
