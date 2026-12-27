@@ -14,16 +14,32 @@
 #define NGS2_ERR_INVALID_ARG ((int32_t)0x80660002)
 
 typedef struct {
+    void *data;
+    uint64_t size;
+} Ngs2BufferInfo;
+
+typedef struct {
+    void *buffer;
+    uint64_t buffer_size;
+    uint32_t waveform_type;
+    uint32_t num_channels;
+} Ngs2RenderBufferInfo;
+
+typedef struct {
     uint32_t magic;
     uint32_t id;
     uint32_t max_voices;
     uint32_t rack_id;
+    void *buf_data;
+    uint64_t buf_size;
 } Ngs2Rack;
 
 typedef struct {
     uint32_t magic;
     uint32_t sample_rate;
     uint32_t grain_samples;
+    void *buf_data;
+    uint64_t buf_size;
 } Ngs2System;
 
 /* Minimal SceNgs2WaveformFormat / Info layout (matches PS4 SDK SceNgs2WaveformInfo). */
@@ -52,57 +68,78 @@ typedef struct {
 static pthread_mutex_t ngs2_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t next_rack_id = 1;
 
-static ABI int32_t ngs2_sys_query_size(const void *option, uint64_t *out_size) {
+static ABI int32_t ngs2_sys_query_size(const void *option, Ngs2BufferInfo *out_info) {
     (void)option;
-    if (!out_size) return NGS2_ERR_INVALID_ARG;
-    *out_size = 64 * 1024;
+    if (!out_info) return NGS2_ERR_INVALID_ARG;
+    out_info->data = NULL;
+    out_info->size = 64 * 1024;
     return NGS2_OK;
 }
 
-static ABI int32_t ngs2_sys_create(const void *option, void *buf, uint64_t buf_size, uintptr_t *out_handle) {
+static ABI int32_t ngs2_sys_create(const void *option, const Ngs2BufferInfo *buf_info, uintptr_t *out_handle) {
     (void)option;
     if (!out_handle) return NGS2_ERR_INVALID_ARG;
-    Ngs2System *sys = (buf && buf_size >= sizeof(Ngs2System)) ? (Ngs2System *)buf : (Ngs2System *)calloc(1, sizeof(Ngs2System));
+    void *buf = buf_info ? buf_info->data : NULL;
+    uint64_t buf_size = buf_info ? buf_info->size : 0;
+    Ngs2System *sys = (buf && buf_size >= sizeof(Ngs2System)) ? (Ngs2System *)buf
+                                                              : (Ngs2System *)calloc(1, sizeof(Ngs2System));
     if (!sys) return NGS2_ERR_INVALID_ARG;
     sys->magic = 0x4E475332u;
     sys->sample_rate = 48000;
     sys->grain_samples = 256;
+    sys->buf_data = buf;
+    sys->buf_size = buf_size;
     *out_handle = (uintptr_t)sys;
     puts("Runtime: Ngs2 system created (silent stub)");
     return NGS2_OK;
 }
 
-static ABI int32_t ngs2_sys_destroy(uintptr_t handle, uint64_t *out_buf_size) {
-    (void)handle;
-    if (out_buf_size) *out_buf_size = 0;
-    return NGS2_OK;
-}
-
-static ABI int32_t ngs2_sys_render(uintptr_t handle, void *buffer, uint64_t buffer_size) {
-    (void)handle;
-    if (buffer && buffer_size) {
-        runtime_memory_prepare_cpu_write((uintptr_t)buffer, buffer_size);
-        memset(buffer, 0, (size_t)buffer_size);
-        runtime_memory_note_cpu_write((uintptr_t)buffer, buffer_size);
+static ABI int32_t ngs2_sys_destroy(uintptr_t handle, Ngs2BufferInfo *out_info) {
+    if (out_info) {
+        if (handle) {
+            const Ngs2System *sys = (const Ngs2System *)handle;
+            out_info->data = sys->buf_data;
+            out_info->size = sys->buf_size;
+        } else {
+            out_info->data = NULL;
+            out_info->size = 0;
+        }
     }
     return NGS2_OK;
 }
 
-static ABI int32_t ngs2_rack_query_size(uintptr_t sys, uint32_t rack_id, const void *option, uint64_t *out_size) {
-    (void)sys;
+static ABI int32_t ngs2_sys_render(uintptr_t handle, const Ngs2RenderBufferInfo *infos, uint32_t num_infos) {
+    (void)handle;
+    if (!infos || num_infos == 0) return NGS2_OK;
+    if (num_infos > 16) num_infos = 16;
+    for (uint32_t i = 0; i < num_infos; ++i) {
+        if (infos[i].buffer && infos[i].buffer_size && infos[i].buffer_size <= (16u << 20)) {
+            runtime_memory_prepare_cpu_write((uintptr_t)infos[i].buffer, infos[i].buffer_size);
+            memset(infos[i].buffer, 0, (size_t)infos[i].buffer_size);
+            runtime_memory_note_cpu_write((uintptr_t)infos[i].buffer, infos[i].buffer_size);
+        }
+    }
+    return NGS2_OK;
+}
+
+static ABI int32_t ngs2_rack_query_size(uint32_t rack_id, const void *option, Ngs2BufferInfo *out_info) {
     (void)rack_id;
     (void)option;
-    if (!out_size) return NGS2_ERR_INVALID_ARG;
-    *out_size = 64 * 1024;
+    if (!out_info) return NGS2_ERR_INVALID_ARG;
+    out_info->data = NULL;
+    out_info->size = 64 * 1024;
     return NGS2_OK;
 }
 
 static ABI int32_t ngs2_rack_create(uintptr_t sys, uint32_t rack_id, const void *option,
-                                    void *buf, uint64_t buf_size, uintptr_t *out_handle) {
+                                    const Ngs2BufferInfo *buf_info, uintptr_t *out_handle) {
     (void)sys;
     (void)option;
     if (!out_handle) return NGS2_ERR_INVALID_ARG;
-    Ngs2Rack *rack = (buf && buf_size >= sizeof(Ngs2Rack)) ? (Ngs2Rack *)buf : (Ngs2Rack *)calloc(1, sizeof(Ngs2Rack));
+    void *buf = buf_info ? buf_info->data : NULL;
+    uint64_t buf_size = buf_info ? buf_info->size : 0;
+    Ngs2Rack *rack = (buf && buf_size >= sizeof(Ngs2Rack)) ? (Ngs2Rack *)buf
+                                                           : (Ngs2Rack *)calloc(1, sizeof(Ngs2Rack));
     if (!rack) return NGS2_ERR_INVALID_ARG;
     pthread_mutex_lock(&ngs2_lock);
     uint32_t id = next_rack_id++;
@@ -111,13 +148,23 @@ static ABI int32_t ngs2_rack_create(uintptr_t sys, uint32_t rack_id, const void 
     rack->id = id;
     rack->rack_id = rack_id;
     rack->max_voices = 64;
+    rack->buf_data = buf;
+    rack->buf_size = buf_size;
     *out_handle = (uintptr_t)rack;
     return NGS2_OK;
 }
 
-static ABI int32_t ngs2_rack_destroy(uintptr_t rack_handle, uint64_t *out_buf_size) {
-    (void)rack_handle;
-    if (out_buf_size) *out_buf_size = 0;
+static ABI int32_t ngs2_rack_destroy(uintptr_t rack_handle, Ngs2BufferInfo *out_info) {
+    if (out_info) {
+        if (rack_handle) {
+            const Ngs2Rack *rack = (const Ngs2Rack *)rack_handle;
+            out_info->data = rack->buf_data;
+            out_info->size = rack->buf_size;
+        } else {
+            out_info->data = NULL;
+            out_info->size = 0;
+        }
+    }
     return NGS2_OK;
 }
 
