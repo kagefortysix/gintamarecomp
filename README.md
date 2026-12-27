@@ -11,7 +11,7 @@
 
 </div>
 
-Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble / Gintama Ranbu (銀魂乱舞)** targeting **Windows x64** and **Linux x64**, built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**.
+Built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**, targeting **Windows x64** and **Linux x64**.
 
 > **Legal Notice:** This repository contains **zero** copyrighted game assets, executables, PRX modules, encryption keys, or PlayStation firmware files. You must supply your own legally dumped, decrypted copy of **Gintama Rumble**.
 
@@ -21,44 +21,38 @@ Native x86-64 PlayStation 4 compatibility runtime & PC port for **Gintama Rumble
 
 ### Game Versions
 
-All three Title IDs have been **tested directly on Windows x64** (boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompt switching, FSR 3.1 upscaling, live blur toggles, and in-game overlay):
+All three Title IDs have been **tested on Windows x64** across boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompts, FSR 3.1 upscaling, live blur toggles, and the in-game overlay:
 
-| Title ID | Region | Tested Features | Status |
+| Title ID | Region | Status | Notes |
 |---|---|---|---|
-| `CUSA08201` | Japan (*銀魂乱舞 AV EDITION*) | Boot, menus, 3D battle, audio, saves, trophies, JP font prompts, FSR 3.1, live Skill/DoF & Motion Blur toggles | Playable (Tested) |
-| `CUSA08278` | Asia (English) | Boot, menus, 3D battle, 60+ FPS, audio, saves, trophies, Xbox/KB&M prompts, subtitles, FSR 3.1, blur toggles | Playable (Tested) |
-| `CUSA08279` | Asia (Chinese / English / Korean) | Boot, intro, tutorial, menus, 3D battle, audio, saves, trophies, prompt switching, FSR 3.1, blur toggles | Playable (Tested) |
+| `CUSA08201` | Japan (*銀魂乱舞 AV EDITION*) | Playable (Tested) | JP font prompts & AV Edition verified |
+| `CUSA08278` | Asia (English) | Playable (Tested) | English subtitles, 60+ FPS & Xbox/KB&M prompts |
+| `CUSA08279` | Asia (Chinese / English / Korean) | Playable (Tested) | Multi-language Asia build verified |
 
 ### Platform Status
 
 | Platform | Status | Notes |
 |---|---|---|
-| **Windows x64** | **Tested & Verified** | Tested on AMD Radeon RX 5700 XT across all 3 Title IDs (`CUSA08201`, `CUSA08278`, `CUSA08279`). |
+| **Windows x64** | **Tested & Verified** | Tested on AMD Radeon RX 5700 XT across all 3 Title IDs. |
 | **Linux x64** | **Untested (CI Build)** | Compiles and packages cleanly via GitHub Actions (GCC 14), currently untested. Reports & feedback are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
 
 ---
 
 ## Key Features
 
-* **Native x86-64 Execution:** Runs the game's original x86-64 `eboot.bin` alongside its bundled `libc.prx` and `libSceFios2.prx` directly on your PC CPU without CPU emulation overhead.
-* **Vulkan Graphics, Upscaling & Post-Process Controls:**
-  * Translates PS4 GNM/GNMX draw commands and AMD GCN shaders to Vulkan SPIR-V with persistent shader/pipeline caching.
-  * Real **AMD FSR 3.1 (Temporal Upscaling)** using Gintama's live 3D camera motion vectors and depth buffer (with read-only depth proxy sampling for full speed in soft-particle battle scenes), plus **FSR 1.0**, **FSR 4**, **NVIDIA DLSS**, **Frame Generation**, **RCAS Sharpening**, and **AMD Anti-Lag 2 / NVIDIA Reflex**.
-  * Live **Skill / DoF Blur** (bypasses Awakening, Finisher & cutscene Bokeh DoF + radial blur without affecting bloom) and **Motion Blur** toggles — switchable in real time without restarting.
+* **Native x86-64 Execution:** Runs the original x86-64 `eboot.bin` alongside `libc.prx` and `libSceFios2.prx` directly on your PC CPU without CPU emulation overhead.
+* **Vulkan Renderer, Upscaling & Post-Process Controls:**
+  * Translates PS4 GNM/GNMX commands and AMD GCN shaders to Vulkan SPIR-V with persistent shader/pipeline caching.
+  * Real **AMD FSR 3.1 (Temporal Upscaling)** using Gintama's live 3D camera motion vectors and depth buffer (with read-only depth proxy sampling for full battle performance), plus **FSR 1.0**, **FSR 4**, **NVIDIA DLSS**, **Frame Generation**, **RCAS Sharpening**, and **AMD Anti-Lag 2 / NVIDIA Reflex**.
+  * Live **Skill / DoF Blur** (bypasses Awakening, Finisher & cutscene Bokeh DoF + radial blur without affecting bloom) and **Motion Blur** toggles — switchable on the fly without restarting.
   * Windowed / Borderless Fullscreen with automatic display work-area clamping.
-* **Built-in Pre-Launch UI (`SDL3 + Dear ImGui`) & Synced In-Game Overlay:**
+* **Pre-Launch UI (`SDL3 + Dear ImGui`) & Synced In-Game Overlay:**
   * Opens automatically when running `gintama.exe` / `gintama` (skip directly to gameplay with `--play`).
-  * **Home:** Live `param.sfo` detection (`CUSA08201` / `CUSA08278` / `CUSA08279`), official artwork preview from your dump, active display/controller summary, and overlay hotkey reminder.
-  * **Display:** Detected GPU capability strip, monitor selection, Windowed / Borderless Fullscreen, resolution presets (`720p`–`4K`), FPS cap, Anisotropic Filtering, Texture Quality, Upscaler & Preset, RCAS Sharpening, Frame Generation, Low Latency, FPS Counter, Fast Boot (`BB_LAYER_MEMORY=0`), and live **Skill / DoF Blur** & **Motion Blur** toggles.
-  * **Controls:** Interactive remapping for all 24 PS4 inputs (*click → press key/mouse button*), **Gintama Musou** (`WASD + J/K/L/I/U/O`) and **Mouse + WASD** presets, Mouse Look, stick deadzone, SDL3 gamepad detection, and **In-Game Button Icons** (**Auto / PlayStation / Xbox / Keyboard & Mouse**).
-  * **Saves:** Automatic save slot detection, one-click atomic backups, restore with confirmation, and safe save folder import.
-  * **Trophies:** Built-in metadata for all **50 Gintama Rumble trophies**, official PNG icons extracted from your dump's `trophy00.trp`, live unlock tracking, plus optional `TROP.XML` import / trophy key decryption.
-  * **System:** Game dump & user/cache folder pickers, player name, audio toggle, debug logging, CPU check toggle, and Reset to Default.
-  * **About:** Project info, repository & credits links, and built-in **Check for Updates** via GitHub Releases.
-  * **In-Game Overlay:** Press **`Insert`** (Keyboard), **hold `Select` (~0.8s)**, or press **Home / Guide** (Gamepad) to change upscaling, FPS cap, blur toggles, button prompts, and more on the fly — all settings stay 2-way synced with `gintama.ini`.
-* **In-Game Button Prompt Replacement:**
-  * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) and replaces PS4 button glyphs with **Xbox** or **Keyboard & Mouse** icons live.
-* **Gintama Rumble Runtime Extensions & Audio:**
+  * **Launcher Tabs:** **Home** (live `param.sfo` & dump artwork), **Display** (detected GPU strip, resolution `720p`–`4K`, FPS cap, upscaling & blur toggles), **Controls** (24-input remapping, **Gintama Musou** & **Mouse + WASD** presets, SDL3 gamepad & deadzone), **Saves** (atomic backup/restore/import), **Trophies** (all 50 Gintama Rumble trophies with icons extracted from `trophy00.trp` + optional `TROP.XML` import), **System** (folder pickers, audio & advanced flags), and **About** (built-in GitHub **Check for Updates**).
+  * **In-Game Overlay:** Press **`Insert`** (Keyboard), **hold `Select` (~0.8s)**, or press **Home / Guide** (Gamepad) to tweak graphics, FPS cap, blur toggles, and prompts live — 2-way synced with `gintama.ini`.
+* **Live Button Prompt Replacement:**
+  * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) to switch in-game icons between **Auto**, **PlayStation**, **Xbox**, and **Keyboard & Mouse**.
+* **Runtime Extensions & Audio:**
   * Persistent worker pool for `libSceUlt` (`src/runtime_ult.c`), PS4 `EventFlag` & Neo/ASAN queries (`src/runtime_kernel.c`), `libSceNgs2` + 7.1→2.0 stereo downmix & balanced pad speaker audio (`src/runtime_ngs2.c`, `src/runtime_audio.c`), and offline PSN/trophy/dialog stubs (`src/runtime_gintama_stubs.c`).
 
 ---
@@ -69,7 +63,7 @@ All three Title IDs have been **tested directly on Windows x64** (boot, menus, 3
 * **CPU:** 64-bit x86-64 processor supporting **AVX, BMI1, MOVBE, LZCNT, POPCNT, and SSE4.2** (Intel 4th Gen Haswell / 2013+ or AMD Ryzen / Jaguar+).
 * **GPU:** **Vulkan 1.3+** capable GPU with up-to-date drivers (AMD / NVIDIA / Intel).
 * **RAM:** 8 GB minimum (16 GB recommended).
-* **Game Files:** Your own legally dumped, decrypted PS4 copy of *Gintama Rumble* (`CUSA08201`, `CUSA08278`, or `CUSA08279`).
+* **Game Files:** Decrypted PS4 dump of *Gintama Rumble* (`CUSA08201`, `CUSA08278`, or `CUSA08279`).
 
 ---
 
