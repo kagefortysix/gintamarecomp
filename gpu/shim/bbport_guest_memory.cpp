@@ -116,6 +116,8 @@ namespace BbGuestMemory {
 namespace {
 /// The GPU's choice of LayerMemory without BB_LAYER_MEMORY: -1 not known yet, 0 or 1.
 std::atomic<int> layer_default{-1};
+/// Set when BB_LAYER_MEMORY=0 was requested on a non-AMD GPU so LayerMemory() falls back safely.
+std::atomic<bool> force_layer_fallback{false};
 } // namespace
 
 bool MemoryModuleFits(const Vulkan::Instance& instance) {
@@ -144,10 +146,11 @@ bool MemoryModuleFits(const Vulkan::Instance& instance) {
         if (vendor == AmdVendor) {
             return true;
         }
-        std::printf("Guest memory: the sparse arena (BB_LAYER_MEMORY=0) is for AMD GPUs; this GPU "
-                    "is vendor 0x%04x\n",
+        force_layer_fallback.store(true, std::memory_order_release);
+        std::printf("Guest memory: the sparse arena (BB_LAYER_MEMORY=0) is for AMD GPUs (this GPU "
+                    "is vendor 0x%04x); falling back to layer memory module\n",
                     vendor);
-        return false;
+        return true;
     }();
     return ok;
 }
@@ -159,6 +162,9 @@ bool HostImported() {
 bool LayerMemory() {
     // BB_LAYER_MEMORY=1/0 chooses; else MemoryModuleFits (which asks first) sets the module for every GPU
     // (BB_LAYER_MEMORY=0: the sparse arena; NVIDIA's sparse binding stalls for seconds).
+    if (force_layer_fallback.load(std::memory_order_acquire)) {
+        return true;
+    }
     static const bool on = [] {
         const char* env = bb_env("BB_LAYER_MEMORY");
         if (env && *env) {

@@ -493,7 +493,7 @@ struct LauncherState {
     bool sharpen_enabled = true;
     float sharpness = 0.35f;
     int frame_gen_idx = 0;
-    bool fast_memory = true;
+    bool fast_memory = false;
     bool show_fps = false;
     bool effect_dof = true;
     bool effect_motion_blur = true;
@@ -540,7 +540,7 @@ struct LauncherState {
         sharpen_enabled = true;
         sharpness = 0.35f;
         frame_gen_idx = 0;
-        fast_memory = true;
+        fast_memory = false;
         show_fps = false;
         effect_dof = true;
         effect_motion_blur = true;
@@ -1045,16 +1045,29 @@ struct FolderPickResult {
     std::mutex mu;
     bool pending = false;
     bool ready = false;
+    bool failed = false;
     int target = 0;
     std::string chosen;
+    std::string error;
 };
 
 void SDLCALL OnFolderPicked(void* userdata, const char* const* filelist, int filter) {
     (void)filter;
     auto* res = static_cast<FolderPickResult*>(userdata);
+    const char* sdl_err = (!filelist) ? SDL_GetError() : nullptr;
     std::scoped_lock lock(res->mu);
     res->pending = false;
-    if (filelist && filelist[0] && filelist[0][0]) {
+    if (!filelist) {
+        res->failed = true;
+        if (sdl_err && sdl_err[0]) {
+            res->error = std::string("File dialog unavailable (") + sdl_err +
+                         "). Type the path directly or install zenity / xdg-desktop-portal.";
+        } else {
+            res->error = "File dialog unavailable. Type the path directly or install zenity / xdg-desktop-portal.";
+        }
+        return;
+    }
+    if (filelist[0] && filelist[0][0]) {
         res->chosen = filelist[0];
         res->ready = true;
     }
@@ -2220,7 +2233,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         return 0;
     }
     SDL_SetWindowMinimumSize(window, 840, 540);
+#ifdef _WIN32
     gintama_apply_window_icon(window);
+#endif
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -2363,6 +2378,23 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     cheats.Refresh(st.user_dir);
                 }
                 pick.ready = false;
+            }
+            if (pick.failed) {
+                if (pick.target == 2) {
+                    save_status = pick.error;
+                    save_status_err = true;
+                } else if (pick.target == 3) {
+                    trophy_status = pick.error;
+                    trophy_status_err = true;
+                } else if (pick.target == 4) {
+                    cheat_status = pick.error;
+                    cheat_status_err = true;
+                } else {
+                    status_msg = pick.error;
+                    status_is_error = true;
+                }
+                pick.failed = false;
+                pick.error.clear();
             }
         }
 
@@ -2856,7 +2888,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::Spacing();
                     ImGui::Separator();
                     ImGui::Spacing();
-                    ImGui::Checkbox("Fast Direct Memory Chunking (BB_LAYER_MEMORY=0, recommended for fast boot)",
+                    ImGui::Checkbox("AMD Sparse Arena Memory (BB_LAYER_MEMORY=0, AMD GPUs only)",
                                     &st.fast_memory);
                     ImGui::Checkbox("Show FPS Counter Overlay", &st.show_fps);
                     ImGui::Checkbox("Skill & Depth of Field Blur (R2 / Awakening / Cutscenes)", &st.effect_dof);
@@ -2971,10 +3003,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Import Save Folder...")) {
-                        std::scoped_lock lock(pick.mu);
-                        if (!pick.pending) {
-                            pick.pending = true;
-                            pick.target = 2;
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 2;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
                             SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, saves.save_root.string().c_str(), false);
                         }
                     }
@@ -3122,10 +3160,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::Checkbox("Show Hidden", &show_hidden_trophies);
                     ImGui::SameLine();
                     if (ImGui::Button("Import TROP.XML...")) {
-                        std::scoped_lock lock(pick.mu);
-                        if (!pick.pending) {
-                            pick.pending = true;
-                            pick.target = 3;
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 3;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
                             static const SDL_DialogFileFilter xml_flt[] = {{"Trophy XML", "xml"}};
                             SDL_ShowOpenFileDialog(OnFolderPicked, &pick, window, xml_flt, 1,
                                                    trophies.trophy_folder.string().c_str(), false);
@@ -3315,10 +3359,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Import GoldHEN (.shn / .json)...")) {
-                        std::scoped_lock lock(pick.mu);
-                        if (!pick.pending) {
-                            pick.pending = true;
-                            pick.target = 4;
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 4;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
                             static const SDL_DialogFileFilter ch_flt[] = {{"GoldHEN Cheats", "shn;json"}};
                             SDL_ShowOpenFileDialog(OnFolderPicked, &pick, window, ch_flt, 1,
                                                    cheats.cheats_dir.string().c_str(), false);
@@ -3396,10 +3446,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##G", ImVec2(102.0f, 0.0f))) {
-                        std::scoped_lock lock(pick.mu);
-                        if (!pick.pending) {
-                            pick.pending = true;
-                            pick.target = 0;
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 0;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
                             SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.game_dir, false);
                         }
                     }
@@ -3412,10 +3468,16 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##U", ImVec2(102.0f, 0.0f))) {
-                        std::scoped_lock lock(pick.mu);
-                        if (!pick.pending) {
-                            pick.pending = true;
-                            pick.target = 1;
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 1;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
                             SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.user_dir, false);
                         }
                     }

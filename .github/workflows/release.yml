@@ -145,10 +145,49 @@ jobs:
           mkdir -p "$STAGE/gpu" "$STAGE/scripts" "$STAGE/user" "$STAGE/runtime"
           cp out/gintama "$STAGE/gintama"
           cp out/gpu/libbbgpu.so "$STAGE/gpu/libbbgpu.so"
-          SDL3_LIBDIR="$(pkg-config --variable=libdir sdl3 2>/dev/null || echo /usr/local/lib)"
-          if ls "$SDL3_LIBDIR"/libSDL3.so* >/dev/null 2>&1; then
-            cp -a "$SDL3_LIBDIR"/libSDL3.so* "$STAGE/gpu/"
-          fi
+          # Bundle non-core shared libraries (SDL3, Zydis, fmt, xxhash, FFmpeg, etc.) recursively
+          # so the portable archive runs out-of-the-box across Linux distros without apt installs.
+          python3 - "$STAGE/gintama" "$STAGE/gpu/libbbgpu.so" "$STAGE/gpu" <<'PY'
+          import os, re, shutil, subprocess, sys
+          roots = sys.argv[1:-1]
+          out_dir = sys.argv[-1]
+          # Standard system/driver ABI libraries that must come from the host OS/GPU driver.
+          SKIP_PREFIXES = (
+              "linux-vdso", "ld-linux", "libc.so", "libm.so", "libdl.so", "librt.so",
+              "libpthread.so", "libresolv.so", "libutil.so", "libanl.so", "libnsl.so",
+              "libstdc++.so", "libgcc_s.so", "libgomp.so",
+              "libvulkan.so", "libGL", "libEGL", "libOpenGL", "libGLES", "libdrm", "libgbm",
+              "libX11", "libXext", "libXrandr", "libXcursor", "libXi", "libXfixes", "libXss",
+              "libXrender", "libXau", "libXdmcp", "libxcb", "libwayland", "libxkbcommon",
+              "libasound", "libpulse", "libpipewire", "libdbus", "libsystemd", "libudev",
+              "libglib-", "libgobject-", "libgio-", "libgmodule-", "libgthread-",
+              "libfontconfig", "libfreetype", "libexpat", "libz.so", "libzstd", "libbz2",
+              "liblzma", "libssl.so", "libcrypto.so", "libffi.so", "libpcre", "libmount",
+              "libblkid", "libselinux", "libcap.so", "libgcrypt", "libgpg-error",
+              "libbbgpu.so",
+          )
+          seen = set()
+          queue = list(roots)
+          while queue:
+              target = queue.pop(0)
+              out = subprocess.check_output(["ldd", target], text=True, stderr=subprocess.DEVNULL)
+              for line in out.splitlines():
+                  m = re.search(r"^\s*([^\s]+)\s*=>\s*(/\S+)", line)
+                  if not m:
+                      continue
+                  soname, path = m.group(1), m.group(2)
+                  if soname in seen or any(soname.startswith(p) for p in SKIP_PREFIXES):
+                      continue
+                  seen.add(soname)
+                  if not os.path.exists(path):
+                      continue
+                  real = os.path.realpath(path)
+                  dst = os.path.join(out_dir, soname)
+                  if not os.path.exists(dst):
+                      shutil.copy2(real, dst)
+                      queue.append(real)
+          print(f"Bundled {len(seen)} shared libraries into {out_dir}")
+          PY
           cp run_gintama.sh README.md CREDITS.md NOTICE LICENSE "$STAGE/"
           sed -i 's/\r$//' "$STAGE/run_gintama.sh"
           chmod +x "$STAGE/gintama" "$STAGE/run_gintama.sh"

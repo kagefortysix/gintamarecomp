@@ -34,7 +34,7 @@ if [[ ! -x "$EXE" ]]; then
 fi
 
 export BB_GPU_USER_DIR="$USER_DIR"
-export BB_LAYER_MEMORY="${BB_LAYER_MEMORY:-0}"
+export BB_LAYER_MEMORY="${BB_LAYER_MEMORY:-1}"
 
 if [[ "$PLAY" -eq 1 ]]; then
     if [[ -z "$GAME_DIR" && -f "$ROOT/game/eboot.bin" ]]; then
