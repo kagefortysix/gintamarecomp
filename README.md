@@ -15,6 +15,11 @@ Built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**, tar
 
 > **Legal Notice:** This repository contains **zero** copyrighted game assets, executables, PRX modules, encryption keys, or PlayStation firmware files. You must supply your own legally dumped, decrypted copy of **Gintama Rumble**.
 
+<p align="center">
+  <img src="docs/screenshots/launcher.jpg" alt="Pre-Launch UI" width="49%" />
+  <img src="docs/screenshots/gameplay.jpg" alt="3D Battle Gameplay" width="49%" />
+</p>
+
 ---
 
 ## Supported Releases & Test Status
