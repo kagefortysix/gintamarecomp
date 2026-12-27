@@ -31,7 +31,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 |---|---|---|---|
 | `CUSA08201` | Japan (*銀魂乱舞 AV EDITION*) | Playable (Tested) | JP font prompts & AV Edition verified |
 | `CUSA08278` | Asia (English) | Playable (Tested) | English subtitles, 60+ FPS & Xbox/KB&M prompts |
-| `CUSA08279` | Asia (Chinese / English / Korean) | Playable (Tested) | Multi-language Asia build verified |
+| `CUSA08279` | Asia (Chinese / Korean) | Playable (Tested) | Traditional Chinese & Korean build verified |
 
 ### Platform Status
 
