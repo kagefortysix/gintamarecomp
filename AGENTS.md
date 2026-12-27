@@ -1,0 +1,68 @@
+# AGENTS.md — gintamarecomp
+
+Workspace instructions and project context for AI coding agents working on **gintamarecomp** across Windows and Linux.
+
+## Project Identity
+- **Repository:** `https://github.com/kagefortysix/gintamarecomp`
+- **Community Discord:** `https://discord.gg/DdMftXyfhT`
+- **Maintainer:** `Kage46` (`kagefortysix`)
+- **License:** GPL-2.0-or-later (derived from `bbport` / `deadinside28/bloodborne_pc`). Keep `NOTICE` untouched.
+- **Legal Rule:** Never commit copyrighted PS4 game assets, `eboot.bin`, PRX modules, firmware files, or Sony encryption keys.
+
+## Supported Game Versions (Multi-Region Parity Required)
+All features, binary patches, camera hooks, and cheat AOBs must work across all three PS4 Title IDs of *Gintama Rumble / Gintama Ranbu (銀魂乱舞)*:
+
+| Title ID | Region | Version | Notes |
+|---|---|---|---|
+| `CUSA08201` | Japan (*AV EDITION*) | `v01.00` | Japanese font atlas & AV Edition BGM/voice |
+| `CUSA08278` | Asia (English) | `v01.00` | English subtitles |
+| `CUSA08279` | Asia (Chinese / Korean) | `v01.06` | Struct offsets differ from `v01.00` (e.g. `+0x20000` shift on some globals/structs) |
+
+- When inspecting local PS4 `eboot.bin` files (SELF-wrapped, magic `4f153d1d`), unwrap with `parse_self()` in `scripts/prepare.py`.
+- Never hardcode single-version offsets when AOB signatures or register-level code-cave hooks can cover both `v01.00` and `v01.06`.
+
+## Key Codebase Map
+- **Core Native Loader & Runtime (`src/`):**
+  - `src/probe.c` — ELF/BBPROBE5 loader, segment protection, cheat engine init, launcher dispatch.
+  - `src/runtime*.c` — Automatically globbed by both `gpu/CMakeLists.txt` (Windows) and `build.sh` (Linux):
+    - `src/runtime_cheats.{h,c}` — Multi-region AOB-verified live cheat engine + GoldHEN `.shn`/`.json` loader.
+    - `src/runtime_thread.c` — Guest thread registry + `runtime_thread_with_guests_paused` safe hot-patch synchronization.
+    - `src/runtime_ult.c`, `src/runtime_ngs2.c`, `src/runtime_audio.c`, `src/runtime_pad.c`, `src/runtime_trophy.c`, `src/runtime_gintama_stubs.c`.
+- **GPU, Launcher & Overlay (`gpu/`):**
+  - `gpu/games/gintama.cpp` — Gintama Rumble GPU profile (aspect ratio, camera CBs, blur pass detection).
+  - `gpu/shim/gintama_launcher.cpp` — SDL3 + Dear ImGui Pre-Launch UI (Home, Display, Controls, Saves, Trophies, Cheats, System, About).
+  - `gpu/shim/bbport_overlay.cpp` — In-Game Quick Settings Overlay (`Insert` / Hold `Select` / `Home`), 2-way synced with `gintama.ini` & per-Title-ID cheat state.
+  - `gpu/shim/bbport_guest_memory.cpp` — Guest memory backend (default `BB_LAYER_MEMORY=1`; auto-fallback when `BB_LAYER_MEMORY=0` is requested on non-AMD GPUs).
+  - `gpu/render/raster_bind.cpp`, `gpu/render/presenter.cpp`, `gpu/vulkan/swapchain.{h,cpp}`, `gpu/upscale/` — Aspect ratio/FOV camera CB patching, live VSync swapchain recreation, FSR 3.1 / Frame Gen / DLSS.
+- **Environment Variables & Tests:**
+  - `gpu/shim/bb_env_vars.def` + `scripts/env_vars.py` + `docs/ENVIRONMENT.md` + `tests/test_env_vars.py`.
+  - Whenever adding or editing any `BB_*` env var, regenerate `docs/ENVIRONMENT.md` via `python scripts/env_vars.py --doc` and verify `python tests/test_env_vars.py` passes.
+  - `tests/test_gpu_runtime_stubs.cpp` — Add matching C stub symbols whenever `libbbgpu` calls a new `runtime_*` function.
+
+## Build & Verification Commands
+
+### Windows x64 (MSYS2 CLANG64)
+- Check `gintama.exe` is not running before linking (`ld.lld` fails with Permission denied if locked).
+- Do **not** prepend `C:\msys64\usr\bin` to `PATH` when invoking `git` (breaks Windows Git Credential Manager).
+```powershell
+$env:PATH = "C:\msys64\clang64\bin;" + $env:PATH
+cmake --build out/win-build --target gintama -j 8
+python tests/test_env_vars.py
+```
+
+### Linux x64 (GCC 14 / Clang)
+- `build.sh` compiles `src/*.c` with strict `-std=c11 -Wall -Wextra -Werror` — always verify zero warnings (including `-Wunused-function` and `-Wformat-truncation`).
+```bash
+CC=gcc-14 CXX=g++-14 BB_LTO=OFF bash build.sh --test
+```
+
+### Submodule & CI Notes
+- `gpu/third_party/fsr-vulkan` carries local patches from `gpu/patches/fsr-vulkan/` applied at build time; **never stage or commit** its dirty gitlink unless intentionally updating the submodule revision.
+- Releases are triggered manually via `.github/workflows/release.yml` (`workflow_dispatch` only — never runs automatically on push).
+
+## Maintainer Preferences & Workflow Rules
+- **Language:** Respond concisely in natural **Indonesian** (unless the user writes in English).
+- **Commits:** Always use clean **Conventional Commits** (`feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`, `chore(scope): ...`).
+- **Push Policy:** **Never `git push` automatically** — commit locally first and wait for explicit user approval before pushing.
+- **Release Checklist:** Before every new GitHub Release, always remind the user to check and update `README.md` for newly added features, and write clean release notes summarizing changes since the previous tag without duplicate fix bullets.
+- **CodeRabbit Reviews:** When running or summarizing CodeRabbit CLI findings, preserve exact finding severities (`critical`, `major`, `minor`, `trivial`, `info`, `none`).

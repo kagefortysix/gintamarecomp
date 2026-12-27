@@ -25,7 +25,7 @@ Built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**, tar
 
 ### Game Versions
 
-All three Title IDs have been **tested on Windows x64** across boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompts, FSR 3.1 upscaling, live blur toggles, and the in-game overlay:
+All three Title IDs have been **tested on Windows x64** across boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompts, FSR 3.1 upscaling, aspect ratio / FOV, live VSync & blur toggles, per-Title-ID cheats, and the in-game overlay:
 
 | Title ID | Region | Status | Notes |
 |---|---|---|---|
@@ -38,7 +38,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 | Platform | Status | Notes |
 |---|---|---|
 | **Windows x64** | **Tested & Verified** | Tested on AMD Radeon RX 5700 XT across all 3 Title IDs. |
-| **Linux x64** | **Untested (CI Build)** | Compiles and packages cleanly via GitHub Actions (GCC 14), currently untested. Reports & feedback are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
+| **Linux x64** | **Experimental (CI Build)** | Self-contained portable `.tar.gz` built via GitHub Actions (GCC 14) with bundled runtime libraries. Reports & feedback on native Linux / Steam Deck are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
 
 ---
 
@@ -48,12 +48,16 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 * **Vulkan Renderer, Upscaling & Post-Process Controls:**
   * Translates PS4 GNM/GNMX commands and AMD GCN shaders to Vulkan SPIR-V with persistent shader/pipeline caching.
   * Real **AMD FSR 3.1 (Temporal Upscaling)** using Gintama's live 3D camera motion vectors and depth buffer (with read-only depth proxy sampling for full battle performance), plus **FSR 1.0**, **FSR 4**, **NVIDIA DLSS**, **Frame Generation**, **RCAS Sharpening**, and **AMD Anti-Lag 2 / NVIDIA Reflex**.
-  * Live **Skill / DoF Blur** (bypasses Awakening, Finisher & cutscene Bokeh DoF + radial blur without affecting bloom) and **Motion Blur** toggles — switchable on the fly without restarting.
+  * **Aspect Ratio / Ultrawide & Live Camera FOV:** Supports `Auto`, `4:3`, `16:9`, `16:10`, `21:9`, and `32:9` with live FOV scaling (`0.70x–1.40x`) patched cleanly across both 3D geometry and particle/VFX camera buffers (synced with FSR 3.1 / Frame Gen motion vectors).
+  * Live **VSync** (On / Off without restarting), **Skill / DoF Blur** (bypasses Awakening, Finisher & cutscene Bokeh DoF + radial blur without affecting bloom), and **Motion Blur** toggles.
   * Windowed / Borderless Fullscreen with automatic display work-area clamping.
 * **Pre-Launch UI (`SDL3 + Dear ImGui`) & Synced In-Game Overlay:**
   * Opens automatically when running `gintama.exe` / `gintama` (skip directly to gameplay with `--play`).
-  * **Launcher Tabs:** **Home** (live `param.sfo` & dump artwork), **Display** (detected GPU strip, resolution `720p`–`4K`, FPS cap, upscaling & blur toggles), **Controls** (24-input remapping, **Gintama Musou** & **Mouse + WASD** presets, SDL3 gamepad & deadzone), **Saves** (atomic backup/restore/import), **Trophies** (all 50 Gintama Rumble trophies with icons extracted from `trophy00.trp` + optional `TROP.XML` import), **System** (folder pickers, audio & advanced flags), and **About** (built-in GitHub **Check for Updates**).
-  * **In-Game Overlay:** Press **`Insert`** (Keyboard), **hold `Select` (~0.8s)**, or press **Home / Guide** (Gamepad) to tweak graphics, FPS cap, blur toggles, and prompts live — 2-way synced with `gintama.ini`.
+  * **Launcher Tabs:** **Home** (live `param.sfo` & dump artwork), **Display** (detected GPU strip, resolution `720p`–`4K`, aspect ratio, FOV, VSync, FPS cap, upscaling & blur toggles), **Controls** (24-input remapping, **Gintama Musou** & **Mouse + WASD** presets, SDL3 gamepad & deadzone), **Saves** (atomic backup/restore/import), **Trophies** (all 50 Gintama Rumble trophies with icons extracted from `trophy00.trp` + optional `TROP.XML` import), **Cheats** (per-Title-ID cheat toggles & GoldHEN `.shn`/`.json` import), **System** (folder pickers, audio, **Open Logs Folder**, **Copy System Info**, & advanced flags), and **About** (built-in GitHub **Check for Updates** & **Join Discord**).
+  * **In-Game Overlay:** Press **`Insert`** (Keyboard), **hold `Select` (~0.8s)**, or press **Home / Guide** (Gamepad) to tweak graphics, FOV, VSync, FPS cap, blur toggles, prompts, and cheats live — 2-way synced with `gintama.ini` and per-Title-ID cheat state.
+* **Per-Title-ID Live Cheat Engine (`CUSA08201` / `CUSA08278` / `CUSA08279`):**
+  * Includes 11 built-in AOB-verified cheats (Infinite Health, Special/Awakening gauges, Pachi, CP, Combo, Kills) using isolated code-cave slots so all cheats work simultaneously across `v01.00` and `v01.06`.
+  * Supports importing custom GoldHEN `.shn` and `.json` cheat files per Title ID in `<user_dir>/cheats/`, with thread-safe live toggling from the overlay.
 * **Live Button Prompt Replacement:**
   * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) to switch in-game icons between **Auto**, **PlayStation**, **Xbox**, and **Keyboard & Mouse**.
 * **Runtime Extensions & Audio:**
@@ -63,7 +67,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 
 ## System Requirements
 
-* **OS:** Windows 10 / 11 (64-bit) — *portable ZIP, no Python or Visual C++ installation required* (Linux x64 requires `python3` and system Vulkan/FFmpeg packages).
+* **OS:** Windows 10 / 11 (64-bit) — *portable ZIP, no Python or Visual C++ installation required* (Linux x64 portable `.tar.gz` bundles SDL3, Zydis, fmt, xxHash, and FFmpeg; requires `python3` and standard system Vulkan/display/audio libraries).
 * **CPU:** 64-bit x86-64 processor supporting **AVX, BMI1, MOVBE, LZCNT, POPCNT, and SSE4.2** (Intel 4th Gen Haswell / 2013+ or AMD Ryzen / Jaguar+).
 * **GPU:** **Vulkan 1.3+** capable GPU with up-to-date drivers (AMD / NVIDIA / Intel).
 * **RAM:** 8 GB minimum (16 GB recommended).
@@ -117,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\run_gintama.ps1 -Play -GameDir "D:\ps
 Package a portable Windows ZIP locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.1.1"
+powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.2.0"
 ```
 
 ### Linux x64
