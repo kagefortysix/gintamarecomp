@@ -180,6 +180,10 @@ struct Values {
     /// holds the game's own AA).
     std::atomic<bool> fxaa_forced{false};
     std::atomic<int> aspect{AspectAuto};
+    /// 3D camera FOV multiplier (0.70..1.40, 1.00 = default PS4 FOV). Live.
+    std::atomic<float> fov_scale{1.0f};
+    /// Vertical sync: true = FIFO (no tearing), false = Immediate (unlocked, lowest latency). Live.
+    std::atomic<bool> vsync{true};
     /// The chosen output resolution (PackSize; CurrentOutput fits it to the aspect ratio).
     std::atomic<std::uint32_t> output_res{PackSize(OutputDefault)};
     /// output_res=auto (the default): the monitor's own resolution (CurrentOutput).

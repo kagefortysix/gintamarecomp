@@ -69,6 +69,8 @@ public:
     [[nodiscard]] bool IsGintama() const noexcept {
         return is_gintama;
     }
+    /// Gintama Rumble: (sx, sy) projection matrix multipliers for active aspect ratio & live FOV.
+    [[nodiscard]] std::array<float, 2> GintamaProjectionScale() const noexcept;
     void OnGintamaSceneStart();
     void OnGintamaHdrPass() noexcept {
         gintama_post_seen = true;
@@ -272,6 +274,7 @@ private:
     u32 applied_output = 0; ///< BbSettings::PackSize
     u32 startup_output = 0; ///< the output at launch (hybrid: the game's targets were patched for it)
     float applied_aspect = 0.0f; ///< the output's, given to the game's camera
+    float applied_fov_scale = 1.0f;
     bool snapshot_taken = false;
     bool opaque_valid = false;
     bool mask_ready = false;

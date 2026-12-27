@@ -745,6 +745,9 @@ private:
     [[nodiscard]] vk::Buffer RingHandle(u32 ring) const {
         return ring == 0 ? constant_ring->Handle() : worker_rings[ring - 1]->Handle();
     }
+    [[nodiscard]] const u8* RingData(u32 ring, u64 offset) const {
+        return ring == 0 ? constant_ring->Data(offset) : worker_rings[ring - 1]->Data(offset);
+    }
     /// Stage A: the newest draw pipe packet that reads guest memory, hashed per granule: 256 bytes
     /// for bindings up to 4 KiB, 16 KiB up to 256 KiB, 1 MiB above (a note costs a few granules,
     /// a lookup checks all three). A collision only makes a write wait longer.

@@ -3,7 +3,7 @@
 // Gintama Rumble / Gintama Ranbu (Tamsoft / Bandai Namco):
 //   CUSA08201 = Japan (銀魂乱舞 AV EDITION)
 //   CUSA08278 = Asia (English)
-//   CUSA08279 = Asia (Chinese / Korean / English)
+//   CUSA08279 = Asia (Chinese / Korean)
 // Runs on the generic GPU/runtime paths first; game-specific AOB hooks (FPS, aspect ratio,
 // input, mod overrides) will live here so a single binary supports CUSA08201, CUSA08278, and CUSA08279.
 #include "game_profile.h"
@@ -19,7 +19,7 @@ extern const Profile GintamaProfile = {
     .install_hooks = nullptr,
     .dynamic_writers = {},
     .buffer_copy_shader = 0,
-    .camera_aspect = false,
+    .camera_aspect = true,
     .host_only_allocations = 0,
 };
 

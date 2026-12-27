@@ -273,8 +273,10 @@ bool TemporalUpscaler::OnFrameStart() {
         applied_aspect = aspect;
         BbGuestHooks::SetDisplayAspect(aspect);
     }
+    const float fov_scale = std::clamp(settings.fov_scale.load(std::memory_order_relaxed), 0.70f, 1.40f);
+    const bool fov_changed = std::abs(fov_scale - applied_fov_scale) > 1e-4f;
     const bool changed = output_changed || applied_preset != preset || active != last_active ||
-                         jitter_on != last_jitter || applied_upscaler != upscaler;
+                         jitter_on != last_jitter || applied_upscaler != upscaler || fov_changed;
     if (applied_upscaler != upscaler || (output_changed && BbSettings::IsFsr4(upscaler))) {
         // A failed provider keeps a fatal flag internally; a user retry gets a fresh context, and
         // so does another output (one it could not do, 7680x2160, must not keep it off at 2560x1080).
@@ -343,6 +345,7 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_preset = preset;
     applied_output = output;
     applied_upscaler = upscaler;
+    applied_fov_scale = fov_scale;
     last_active = active;
     last_jitter = jitter_on;
     dispatched_last_frame = false;
@@ -703,11 +706,33 @@ float TemporalUpscaler::SceneMipBias() const {
 
 bool TemporalUpscaler::Scaled() const {
     if (is_gintama) {
-        return Active();
+        return Active() || (target_width * 9 != target_height * 16);
     }
     // FSR 1 upscales the finished frame: the game's post runs at the scene size at 1080p too.
     return scaled_session || target_width != 1920 || target_height != 1080 ||
            BbSettings::IsSpatial(BbSettings::Get().upscaler);
+}
+
+std::array<float, 2> TemporalUpscaler::GintamaProjectionScale() const noexcept {
+    if (!is_gintama) {
+        return {1.0f, 1.0f};
+    }
+    const float fov =
+        std::clamp(BbSettings::Get().fov_scale.load(std::memory_order_relaxed), 0.70f, 1.40f);
+    float sx = 1.0f;
+    float sy = 1.0f;
+    if (Scaled() && target_width > 0 && target_height > 0) {
+        const float aspect = float(target_width) / float(target_height);
+        constexpr float kBaseAspect = 16.0f / 9.0f;
+        if (aspect > kBaseAspect + 1e-3f) {
+            // Ultrawide (21:9, 32:9): Hor+ keeps vertical FOV and widens horizontal view.
+            sx = kBaseAspect / aspect;
+        } else if (aspect < kBaseAspect - 1e-3f) {
+            // Taller than 16:9 (16:10, 4:3): Ver+ keeps full horizontal view and expands vertically.
+            sy = aspect / kBaseAspect;
+        }
+    }
+    return {sx / fov, sy / fov};
 }
 
 void TemporalUpscaler::RunScaled() {

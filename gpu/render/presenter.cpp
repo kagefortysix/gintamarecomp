@@ -771,9 +771,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
         std::scoped_lock lock{Scheduler::submit_mutex};
         swapchain.Recreate(width, height);
     };
-    // A resized window (or one minimised at the last try) needs a new swapchain.
+    // A resized window (or one minimised at the last try, or a live VSync toggle) needs a new swapchain.
     if (width != swapchain.GetWidth() || height != swapchain.GetHeight() ||
-        !swapchain.IsPresentable()) {
+        !swapchain.IsPresentable() || swapchain.NeedsPresentModeUpdate()) {
         recreate();
         if (!swapchain.IsPresentable()) {
             return false;

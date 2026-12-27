@@ -217,15 +217,31 @@ struct ResPreset {
     int h;
 };
 constexpr ResPreset kResPresets[] = {
-    {"1280 x 720 (HD)", 1280, 720},
+    {"1280 x 720 (HD 16:9)", 1280, 720},
+    {"1280 x 800 (16:10)", 1280, 800},
     {"1366 x 768", 1366, 768},
-    {"1440 x 900", 1440, 900},
-    {"1600 x 900", 1600, 900},
-    {"1920 x 1080 (Full HD)", 1920, 1080},
-    {"2560 x 1440 (QHD)", 2560, 1440},
-    {"3840 x 2160 (4K UHD)", 3840, 2160},
+    {"1440 x 900 (16:10)", 1440, 900},
+    {"1600 x 900 (16:9)", 1600, 900},
+    {"1920 x 1080 (Full HD 16:9)", 1920, 1080},
+    {"1920 x 1200 (16:10)", 1920, 1200},
+    {"2560 x 1080 (21:9 Ultrawide)", 2560, 1080},
+    {"2560 x 1440 (QHD 16:9)", 2560, 1440},
+    {"3440 x 1440 (21:9 Ultrawide)", 3440, 1440},
+    {"3840 x 1080 (32:9 Super Ultrawide)", 3840, 1080},
+    {"3840 x 2160 (4K UHD 16:9)", 3840, 2160},
 };
 constexpr int kResCount = int(sizeof(kResPresets) / sizeof(kResPresets[0]));
+
+constexpr const char* kAspectValues[] = {"auto", "4:3", "16:9", "16:10", "21:9", "32:9"};
+constexpr const char* kAspectLabels[] = {
+    "Auto (Fill Screen)",
+    "4:3 (Classic)",
+    "16:9 (Original)",
+    "16:10 (Widescreen)",
+    "21:9 (Ultrawide)",
+    "32:9 (Super Ultrawide)",
+};
+constexpr int kAspectCount = 6;
 
 struct LangOption {
     int code;
@@ -462,6 +478,11 @@ struct LauncherState {
     int display_idx = 0;
     int fullscreen = 0;
     int res_idx = 0;
+    std::string preserved_output_res;
+    bool output_res_dirty = false;
+    int aspect_idx = 0;
+    float fov_scale = 1.0f;
+    bool vsync = true;
     int fps_idx = 2;
     int aniso_idx = 4;
     int tex_qual_idx = 0;
@@ -504,6 +525,11 @@ struct LauncherState {
         display_idx = 0;
         fullscreen = 0;
         res_idx = 0;
+        preserved_output_res.clear();
+        output_res_dirty = true;
+        aspect_idx = 0;
+        fov_scale = 1.0f;
+        vsync = true;
         fps_idx = 2;
         aniso_idx = 4;
         tex_qual_idx = 0;
@@ -536,6 +562,8 @@ struct LauncherState {
     void LoadIni(const std::string& path) {
         std::ifstream f(path);
         if (!f) return;
+        int loaded_res_w = 0;
+        int loaded_res_h = 0;
         std::string line;
         while (std::getline(f, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
@@ -553,10 +581,19 @@ struct LauncherState {
             } else if (k == "launcher.display") display_idx = std::max(0, std::atoi(v.c_str()));
             else if (k == "launcher.fullscreen") fullscreen = std::clamp(std::atoi(v.c_str()), 0, 1);
             else if (k == "launcher.res_w") {
-                int w = std::atoi(v.c_str());
-                for (int i = 0; i < kResCount; ++i) if (kResPresets[i].w == w) res_idx = i;
+                loaded_res_w = std::atoi(v.c_str());
             } else if (k == "launcher.res_h") {
-                // Derived from res_idx; ignore so it doesn't duplicate into extra_ini.
+                loaded_res_h = std::atoi(v.c_str());
+            } else if (k == "aspect_ratio") {
+                for (int i = 0; i < kAspectCount; ++i) if (v == kAspectValues[i]) aspect_idx = i;
+            } else if (k == "fov_scale") {
+                float fv = float(std::atof(v.c_str()));
+                if (std::isfinite(fv)) fov_scale = std::clamp(fv, 0.70f, 1.40f);
+            } else if (k == "vsync") {
+                vsync = std::atoi(v.c_str()) != 0;
+            } else if (k == "output_res") {
+                preserved_output_res = v;
+                output_res_dirty = false;
             } else if (k == "launcher.fps_limit") {
                 int fps = std::atoi(v.c_str());
                 for (int i = 0; i < kFpsCount; ++i) if (kFpsValues[i] == fps) fps_idx = i;
@@ -609,6 +646,24 @@ struct LauncherState {
                 extra_ini[k] = v;
             }
         }
+        if (loaded_res_w > 0) {
+            bool exact = false;
+            for (int i = 0; i < kResCount; ++i) {
+                if (kResPresets[i].w == loaded_res_w && (loaded_res_h <= 0 || kResPresets[i].h == loaded_res_h)) {
+                    res_idx = i;
+                    exact = true;
+                    break;
+                }
+            }
+            if (!exact) {
+                for (int i = 0; i < kResCount; ++i) {
+                    if (kResPresets[i].w == loaded_res_w) {
+                        res_idx = i;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     bool SaveIni(const std::string& path) const {
@@ -628,6 +683,20 @@ struct LauncherState {
         f << "launcher.fullscreen=" << fullscreen << "\n";
         f << "launcher.res_w=" << kResPresets[res_idx].w << "\n";
         f << "launcher.res_h=" << kResPresets[res_idx].h << "\n";
+        f << "aspect_ratio=" << kAspectValues[aspect_idx] << "\n";
+        {
+            char fbuf[32];
+            std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(fov_scale, 0.70f, 1.40f));
+            f << "fov_scale=" << fbuf << "\n";
+        }
+        f << "vsync=" << (vsync ? 1 : 0) << "\n";
+        if (!output_res_dirty && !preserved_output_res.empty()) {
+            f << "output_res=" << preserved_output_res << "\n";
+        } else if (fullscreen) {
+            f << "output_res=auto\n";
+        } else {
+            f << "output_res=" << kResPresets[res_idx].w << "x" << kResPresets[res_idx].h << "\n";
+        }
         f << "launcher.fps_limit=" << kFpsValues[fps_idx] << "\n";
         f << "launcher.aniso=" << kAnisoValues[aniso_idx] << "\n";
         f << "launcher.fast_memory=" << (fast_memory ? 1 : 0) << "\n";
@@ -665,6 +734,13 @@ struct LauncherState {
         SetEnvVar("BB_LANGUAGE", std::to_string(kLanguages[language_idx].code));
         if (display_idx > 0) SetEnvVar("BB_DISPLAY", std::to_string(display_idx));
         SetEnvVar("BB_FULLSCREEN", fullscreen ? "1" : "0");
+        SetEnvVar("BB_ASPECT_RATIO", kAspectValues[aspect_idx]);
+        {
+            char fbuf[32];
+            std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(fov_scale, 0.70f, 1.40f));
+            SetEnvVar("BB_FOV_SCALE", fbuf);
+        }
+        SetEnvVar("BB_VSYNC", vsync ? "1" : "0");
         SetEnvVar("BB_FPS_LIMIT", std::to_string(kFpsValues[fps_idx]));
         SetEnvVar("BB_ANISO", std::to_string(kAnisoValues[aniso_idx]));
         SetEnvVar("BB_TEXTURE_QUALITY", kTexQualValues[tex_qual_idx]);
@@ -695,6 +771,47 @@ struct LauncherState {
 constexpr const char* kAppVersion = GINTAMA_APP_VERSION;
 constexpr const char* kRepoUrl = "https://github.com/kagefortysix/gintamarecomp";
 constexpr const char* kReleasesUrl = "https://github.com/kagefortysix/gintamarecomp/releases";
+constexpr const char* kDiscordUrl = "https://discord.gg/DdMftXyfhT";
+
+std::string BuildSystemInfoText(const LauncherState& st, const GpuProbeInfo& gpu, const SfoInfo& sfo) {
+    char fov_buf[16];
+    std::snprintf(fov_buf, sizeof(fov_buf), "%.2fx", std::clamp(st.fov_scale, 0.70f, 1.40f));
+    std::string out;
+    out += "**gintamarecomp System Info**\n";
+    out += std::string("- Version: ") + kAppVersion + "\n";
+#ifdef _WIN32
+    out += "- OS: Windows x64\n";
+#else
+    out += "- OS: Linux x64\n";
+#endif
+    if (gpu.valid) {
+        out += "- GPU: " + gpu.name;
+        if (gpu.vram_gib > 0) out += " (" + std::to_string(gpu.vram_gib) + " GB)";
+        out += "\n";
+    } else {
+        out += "- GPU: Unknown\n";
+    }
+    if (sfo.eboot_found) {
+        out += "- Game: " + (sfo.title_id.empty() ? std::string("Unknown") : sfo.title_id);
+        if (!sfo.app_ver.empty()) out += " (v" + sfo.app_ver + ")";
+        out += "\n";
+    } else {
+        out += "- Game: Not selected\n";
+    }
+    const std::string res_str = st.fullscreen
+                                    ? std::string("Auto (Monitor)")
+                                    : std::string(kResPresets[st.res_idx].label);
+    out += "- Display: " + res_str + " · " +
+           (st.fullscreen ? "Borderless Fullscreen" : "Windowed") + " · Aspect: " +
+           kAspectLabels[st.aspect_idx] + " · VSync: " + (st.vsync ? "On" : "Off") +
+           " · Cap: " + kFpsLabels[st.fps_idx] + "\n";
+    out += std::string("- Graphics: ") + kUpscalerLabels[st.upscaler_idx] + " · " +
+           kPresetLabels[st.preset_idx] + " · FG: " + kFrameGenLabels[st.frame_gen_idx] +
+           " · FOV: " + fov_buf + "\n";
+    out += std::string("- Effects: Skill/DoF Blur ") + (st.effect_dof ? "On" : "Off") +
+           " · Motion Blur " + (st.effect_motion_blur ? "On" : "Off") + "\n";
+    return out;
+}
 
 std::vector<int> ParseVersionNums(const std::string& tag) {
     std::vector<int> nums;
@@ -2231,17 +2348,46 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         ImGui::TableSetColumnIndex(1);
                         ImGui::SetNextItemWidth(-1.0f);
                         const char* modes[] = {"Windowed", "Borderless Fullscreen"};
-                        ImGui::Combo("##WinMode", &st.fullscreen, modes, 2);
+                        if (ImGui::Combo("##WinMode", &st.fullscreen, modes, 2)) st.output_res_dirty = true;
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0); FormRowLabel("Resolution");
                         ImGui::TableSetColumnIndex(1);
                         ImGui::SetNextItemWidth(-1.0f);
                         if (ImGui::BeginCombo("##Res", kResPresets[st.res_idx].label)) {
-                            for (int i = 0; i < kResCount; ++i)
-                                if (ImGui::Selectable(kResPresets[i].label, i == st.res_idx)) st.res_idx = i;
+                            for (int i = 0; i < kResCount; ++i) {
+                                if (ImGui::Selectable(kResPresets[i].label, i == st.res_idx)) {
+                                    st.res_idx = i;
+                                    st.output_res_dirty = true;
+                                }
+                            }
                             ImGui::EndCombo();
                         }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Aspect Ratio");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::Combo("##Aspect", &st.aspect_idx, kAspectLabels, kAspectCount);
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("Camera FOV");
+                        ImGui::TableSetColumnIndex(1);
+                        {
+                            const float reset_w = 64.0f;
+                            ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - reset_w - 8.0f));
+                            ImGui::SliderFloat("##FovScale", &st.fov_scale, 0.70f, 1.40f, "%.2fx");
+                            ImGui::SameLine(0.0f, 8.0f);
+                            if (ImGui::Button("Reset##Fov", ImVec2(reset_w, 0.0f))) st.fov_scale = 1.0f;
+                        }
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); FormRowLabel("VSync");
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        int vsync_idx = st.vsync ? 1 : 0;
+                        const char* vsync_labels[] = {"Off (Unlocked / Lowest Latency)", "On (No Tearing / FIFO)"};
+                        if (ImGui::Combo("##VSync", &vsync_idx, vsync_labels, 2)) st.vsync = (vsync_idx != 0);
 
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0); FormRowLabel("Frame Rate Cap");
@@ -2796,12 +2942,34 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::Spacing();
                     ImGui::Separator();
                     ImGui::Spacing();
+                    if (ImGui::Button("Open Logs Folder")) {
+                        fs::path uroot = st.user_dir[0] ? fs::path(st.user_dir) : (ExeDir() / "user");
+                        OpenFolderInExplorer(uroot / "log");
+                    }
+                    ImGui::SameLine(0.0f, 10.0f);
+                    if (ImGui::Button("Copy System Info")) {
+                        const std::string info = BuildSystemInfoText(st, gpu, sfo);
+                        if (SDL_SetClipboardText(info.c_str())) {
+                            status_msg = "System info copied to clipboard!";
+                            status_is_error = false;
+                        } else {
+                            status_msg = "Failed to copy system info to clipboard.";
+                            status_is_error = true;
+                        }
+                    }
+                    ImGui::SameLine(0.0f, 10.0f);
                     if (ImGui::Button("Reset All Settings to Default")) {
                         st.LoadDefaults(cfg);
                         sfo = InspectGameDir(st.game_dir);
                         ReloadArtwork(st.game_dir);
                         status_msg = "Defaults restored.";
                         status_is_error = false;
+                    }
+                    if (!status_msg.empty()) {
+                        ImGui::Spacing();
+                        ImGui::TextColored(status_is_error ? ImVec4(0.95f, 0.45f, 0.45f, 1.0f)
+                                                           : ImVec4(0.58f, 0.86f, 0.64f, 1.0f),
+                                           "%s", status_msg.c_str());
                     }
                 }
                 ImGui::EndChild();
@@ -2852,7 +3020,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     }
                     ImGui::PopStyleColor(3);
                     ImGui::SameLine(0.0f, 10.0f);
-                    if (ImGui::Button("Full Upstream Credits", ImVec2(186.0f, 34.0f))) {
+                    if (ImGui::Button("Full Upstream Credits", ImVec2(176.0f, 34.0f))) {
                         fs::path credits_file = ExeDir() / "CREDITS.md";
                         std::error_code ec;
                         if (!fs::is_regular_file(credits_file, ec)) credits_file = fs::current_path(ec) / "CREDITS.md";
@@ -2869,6 +3037,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             SDL_OpenURL("https://github.com/kagefortysix/gintamarecomp/blob/main/CREDITS.md");
                         }
                     }
+                    ImGui::SameLine(0.0f, 10.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.34f, 0.40f, 0.90f, 0.92f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.42f, 0.48f, 0.98f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.33f, 0.78f, 1.0f));
+                    if (ImGui::Button("Join Discord", ImVec2(126.0f, 34.0f))) {
+                        SDL_OpenURL(kDiscordUrl);
+                    }
+                    ImGui::PopStyleColor(3);
 
                     ImGui::Spacing();
                     ImGui::Spacing();

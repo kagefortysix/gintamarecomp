@@ -556,6 +556,54 @@ void GintamaMenu() {
             ImGui::EndCombo();
         }
 
+        RowBegin("VSync");
+        Checkbox("##ginvsync", s.vsync);
+        ImGui::SameLine();
+        ImGui::TextDisabled(s.vsync ? "On (No Tearing / FIFO)" : "Off (Unlocked / Immediate)");
+
+        RowBegin("Aspect Ratio");
+        static constexpr int kAspectVals[] = {
+            BbSettings::AspectAuto,
+            BbSettings::Aspect4x3,
+            BbSettings::Aspect16x9,
+            BbSettings::Aspect16x10,
+            BbSettings::Aspect21x9,
+            BbSettings::Aspect32x9,
+        };
+        static const char* const kAspectLabels[] = {
+            "Auto (Fill Screen)",
+            "4:3 (Classic)",
+            "16:9 (Original)",
+            "16:10 (Widescreen)",
+            "21:9 (Ultrawide)",
+            "32:9 (Super Ultrawide)",
+        };
+        const int cur_asp = s.aspect.load(std::memory_order_relaxed);
+        int asp_idx = 0;
+        for (int i = 0; i < 6; ++i) {
+            if (kAspectVals[i] == cur_asp) {
+                asp_idx = i;
+                break;
+            }
+        }
+        if (ImGui::Combo("##ginaspect", &asp_idx, kAspectLabels, 6)) {
+            Store(s.aspect, kAspectVals[asp_idx], true);
+        }
+
+        RowBegin("Camera FOV");
+        {
+            float fov = std::clamp(s.fov_scale.load(std::memory_order_relaxed), 0.70f, 1.40f);
+            const float reset_w = 54.0f * sc;
+            ImGui::SetNextItemWidth(std::max(80.0f * sc, ImGui::GetContentRegionAvail().x - reset_w - 6.0f * sc));
+            if (ImGui::SliderFloat("##ginfov", &fov, 0.70f, 1.40f, "%.2fx")) {
+                Store(s.fov_scale, fov, true);
+            }
+            ImGui::SameLine(0.0f, 6.0f * sc);
+            if (ImGui::Button("Reset##fov", ImVec2(reset_w, 0.0f))) {
+                Store(s.fov_scale, 1.0f, true);
+            }
+        }
+
         RowBegin("Skill / DoF Blur");
         Checkbox("##gindof", s.effects[BbSettings::EffectDof]);
         ImGui::SameLine();

@@ -129,6 +129,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         for (int a = 0; a < AspectCount; ++a) {
             if (value == AspectKey(a)) v.aspect = a;
         }
+    } else if (key == "fov_scale") {
+        if (std::isfinite(f)) {
+            v.fov_scale = Clamp(f, 0.70f, 1.40f);
+        }
+    } else if (key == "vsync") {
+        v.vsync = i != 0;
     } else {
         for (int e = 0; e < EffectCount; ++e) {
             if (key == Effects[e].key) {
@@ -226,6 +232,7 @@ OutputSize NearestOutput(int aspect, OutputSize size) {
 
 OutputSize CurrentOutput() {
     const auto& v = Get();
+    const int aspect = v.aspect.load(std::memory_order_relaxed);
     if (v.output_auto.load(std::memory_order_relaxed)) {
         // Auto: the monitor's resolution; before the window knows it, what run.sh found
         // (BB_MONITOR_SIZE: its startup patch was made for that size).
@@ -239,10 +246,14 @@ OutputSize CurrentOutput() {
         }();
         if (startup.width >= 640 && startup.height >= 360) m = startup;
         else if (!(m.width >= 640 && m.height >= 360)) m = OutputDefault;
-        return {std::min(m.width, 7680), std::min(m.height, 4320)};
+        OutputSize clamped{std::min(m.width, 7680), std::min(m.height, 4320)};
+        return aspect == AspectAuto ? clamped : NearestOutput(aspect, clamped);
     }
-    return NearestOutput(v.aspect.load(std::memory_order_relaxed),
-                         UnpackSize(v.output_res.load(std::memory_order_relaxed)));
+    const OutputSize chosen = UnpackSize(v.output_res.load(std::memory_order_relaxed));
+    if (aspect == AspectAuto && chosen.width >= 640 && chosen.height >= 360) {
+        return {std::min(chosen.width, 7680), std::min(chosen.height, 4320)};
+    }
+    return NearestOutput(aspect, chosen);
 }
 
 std::string SizeText(OutputSize size) {
@@ -323,7 +334,8 @@ void Load() {
         {"BB_OBJECT_MOTION", "object_motion"},    {"BB_FRAME_GEN", "frame_generation"},
         {"BB_FRAME_GEN_MULTIPLIER", "frame_generation_multiplier"},
         {"BB_LOW_LATENCY", "low_latency"},        {"BB_FSR4_MODEL", "fsr4_model"},
-        {"BB_TEXTURE_QUALITY", "texture_quality"},
+        {"BB_TEXTURE_QUALITY", "texture_quality"},{"BB_ASPECT_RATIO", "aspect_ratio"},
+        {"BB_FOV_SCALE", "fov_scale"},            {"BB_VSYNC", "vsync"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -488,6 +500,8 @@ void Save() {
     put("texture_quality", TextureQualityName(v.texture_quality));
     put("fsr4_model", Fsr4ModelName(v.fsr4_model));
     put("aspect_ratio", AspectKey(v.aspect));
+    put("fov_scale", fixed(v.fov_scale, 2));
+    put("vsync", flag(v.vsync));
     put("output_res", v.output_auto ? std::string{"auto"} : SizeText(CurrentOutput()));
     // Read by run.sh at start.
     put("frame_generation", FrameGenName(v.frame_generation));

@@ -3,6 +3,9 @@
 // bbport render: Rasterizer, resource binding: push data, buffers, vertex and index buffers, and the texture
 // binding helper thread.
 
+#include <cmath>
+#include <cstring>
+
 #include "bbport_button_prompts.h"
 #include "shim/bb_env.h"
 #include "render/raster_internal.h"
@@ -949,17 +952,73 @@ void Rasterizer::BindSpecialBuffer(const Shader::BufferResource& desc, const Sha
     }
 }
 
+namespace {
+
+/// Gintama Rumble (Tamsoft engine): detects the 448-byte (G-buffer/mesh) or 256-byte (VFX/particle)
+/// camera constant buffer and scales its OpenGL perspective projection (and pre-multiplied ViewProj /
+/// WorldViewProj matrices) by (sx, sy) into `dst`, without touching guest memory.
+bool PatchGintamaCameraCb(const float* src, u32 size, float sx, float sy, float* dst) {
+    if (!src || !dst || (size != 448 && size != 256)) {
+        return false;
+    }
+    const u32 view_off = (size == 448) ? 64u : 32u;
+    const u32 proj_off = (size == 448) ? 80u : 48u;
+    const float* view = src + view_off;
+    const float* proj = src + proj_off;
+    if (std::abs(view[12]) > 1e-4f || std::abs(view[13]) > 1e-4f ||
+        std::abs(view[14]) > 1e-4f || std::abs(view[15] - 1.0f) > 1e-4f) {
+        return false;
+    }
+    if (proj[0] < 0.1f || proj[0] > 50.0f || proj[5] < 0.1f || proj[5] > 50.0f ||
+        proj[10] > -0.5f || proj[11] >= 0.0f ||
+        std::abs(proj[14] + 1.0f) > 1e-4f || std::abs(proj[15]) > 1e-4f ||
+        std::abs(proj[1]) > 1e-4f || std::abs(proj[2]) > 1e-4f || std::abs(proj[3]) > 1e-4f ||
+        std::abs(proj[4]) > 1e-4f || std::abs(proj[6]) > 1e-4f || std::abs(proj[7]) > 1e-4f ||
+        std::abs(proj[8]) > 1e-4f || std::abs(proj[9]) > 1e-4f ||
+        std::abs(proj[12]) > 1e-4f || std::abs(proj[13]) > 1e-4f) {
+        return false;
+    }
+    std::memcpy(dst, src, size);
+    const auto scale_mat_xy = [sx, sy](float* m) {
+        for (int c = 0; c < 4; ++c) {
+            m[c] *= sx;
+            m[4 + c] *= sy;
+        }
+    };
+    scale_mat_xy(dst);            // [0..15]: ViewProj (or WVP in 256-byte VFX CB)
+    scale_mat_xy(dst + proj_off); // Proj
+    if (size == 448) {
+        scale_mat_xy(dst + 96);   // [96..111]: WorldViewProj
+    }
+    return true;
+}
+
+} // namespace
+
 void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::Buffer& vsharp,
                                  const Shader::Info& stage, u32 slot, Shader::PushData& push_data,
                                  u64 alignment) {
     const VAddr address = vsharp.base_address;
-    if (gbuffer_draw && address != 0 && memory->IsValidGpuMapping(address, 0)) {
-        if (vsharp.GetSize() == 864 && memory->ClampRangeSize(address, 864) == 864) {
-            camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // Bloodborne camera
-        } else if (vsharp.GetSize() == 448 && upscaler->IsGintama() &&
-                   memory->ClampRangeSize(address, 448) == 448) {
-            camera_motion->OnGintamaConstants(reinterpret_cast<const float*>(address));
+    bool gintama_cb_patched = false;
+    float gintama_cb_data[112];
+    const u32 raw_size = vsharp.GetSize();
+    if (upscaler->IsGintama() && !desc.is_written && (raw_size == 448 || raw_size == 256) &&
+        address != 0 && memory->IsValidGpuMapping(address, 0) &&
+        memory->ClampRangeSize(address, raw_size) == raw_size) {
+        const auto* src = reinterpret_cast<const float*>(address);
+        const auto [sx, sy] = upscaler->GintamaProjectionScale();
+        if ((std::abs(sx - 1.0f) > 1e-4f || std::abs(sy - 1.0f) > 1e-4f) &&
+            PatchGintamaCameraCb(src, raw_size, sx, sy, gintama_cb_data)) {
+            gintama_cb_patched = true;
+            if (gbuffer_draw && raw_size == 448) {
+                camera_motion->OnGintamaConstants(gintama_cb_data);
+            }
+        } else if (gbuffer_draw && raw_size == 448) {
+            camera_motion->OnGintamaConstants(src);
         }
+    } else if (gbuffer_draw && address != 0 && memory->IsValidGpuMapping(address, 0) &&
+               raw_size == 864 && memory->ClampRangeSize(address, 864) == 864) {
+        camera_motion->OnConstants(reinterpret_cast<const float*>(address)); // Bloodborne camera
     }
     if (FrameCapture::Active()) {
         const bool mapped = address != 0 && memory->IsValidGpuMapping(address, 0);
@@ -978,6 +1037,13 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
                                  reinterpret_cast<const void*>(address),
                                  memory->ClampRangeSize(address, vsharp.GetSize()));
         }
+    }
+    if (gintama_cb_patched) {
+        auto& stream = buffer_cache.GetStreamBuffer();
+        const u64 offset = stream.Copy(gintama_cb_data, raw_size, alignment);
+        push_data.AddOffset(slot, 0);
+        buffer_infos.emplace_back(stream.Handle(), offset, raw_size);
+        return;
     }
     if (address == 0 || vsharp.GetSize() == 0) {
         buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
@@ -1076,15 +1142,29 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                       copy_control.size);
         } else if (const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, index) : nullptr) {
             // Copied into the constant ring by the GPU command thread (read-only).
+            bool ring_patched = false;
             if (!desc.IsSpecial()) {
-                if (gbuffer_draw && ring->address != 0 &&
-                    memory->IsValidGpuMapping(ring->address, 0)) {
-                    if (ring->size == 864 && memory->ClampRangeSize(ring->address, 864) == 864) {
-                        camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
-                    } else if (ring->size == 448 && upscaler->IsGintama() &&
-                               memory->ClampRangeSize(ring->address, 448) == 448) {
-                        camera_motion->OnGintamaConstants(reinterpret_cast<const float*>(ring->address));
+                if (upscaler->IsGintama() && (ring->size == 448 || ring->size == 256)) {
+                    const auto* src = reinterpret_cast<const float*>(RingData(ring->ring, ring->offset));
+                    const auto [sx, sy] = upscaler->GintamaProjectionScale();
+                    float patched[112];
+                    if ((std::abs(sx - 1.0f) > 1e-4f || std::abs(sy - 1.0f) > 1e-4f) &&
+                        PatchGintamaCameraCb(src, ring->size, sx, sy, patched)) {
+                        if (gbuffer_draw && ring->size == 448) {
+                            camera_motion->OnGintamaConstants(patched);
+                        }
+                        auto& stream = buffer_cache.GetStreamBuffer();
+                        const u64 offset = stream.Copy(patched, ring->size, alignment);
+                        push_data.AddOffset(binding.buffer, 0);
+                        buffer_infos.emplace_back(stream.Handle(), offset, ring->size);
+                        ring_patched = true;
+                    } else if (gbuffer_draw && ring->size == 448) {
+                        camera_motion->OnGintamaConstants(src);
                     }
+                } else if (gbuffer_draw && ring->address != 0 &&
+                           memory->IsValidGpuMapping(ring->address, 0) &&
+                           ring->size == 864 && memory->ClampRangeSize(ring->address, 864) == 864) {
+                    camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
                 }
                 if (FrameCapture::Active() && ring->address != 0 && ring->size != 0 &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
@@ -1092,9 +1172,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                          reinterpret_cast<const void*>(ring->address),
                                          memory->ClampRangeSize(ring->address, ring->size));
                 }
-                push_data.AddOffset(binding.buffer, 0);
+                if (!ring_patched) {
+                    push_data.AddOffset(binding.buffer, 0);
+                }
             }
-            buffer_infos.emplace_back(RingHandle(ring->ring), ring->offset, ring->size);
+            if (!ring_patched) {
+                buffer_infos.emplace_back(RingHandle(ring->ring), ring->offset, ring->size);
+            }
         } else if (desc.IsSpecial()) {
             BindSpecialBuffer(desc, stage, binding.buffer, alignment);
         } else {

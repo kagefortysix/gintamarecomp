@@ -7,13 +7,14 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (90)
+## Settings (93)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
 | Variable | What it does |
 |---|---|
 | `BB_ANISO` | =N: anisotropic filtering of scene textures (default 16) |
+| `BB_ASPECT_RATIO` | =auto / 4:3 / 16:10 / 16:9 / 21:9 / 32:9: output aspect ratio |
 | `BB_ASYNC_PIPELINES` | =0: new pipelines of passes drawn every frame compiled at once instead of skipping a draw for a frame or two |
 | `BB_AUTO_RENDER_RES` | =1: render resolution picked from the measured frame rate |
 | `BB_BBSC` | =1: seamless co-op (BBSC), the launcher's co-op switch |
@@ -34,6 +35,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_FFX_FG_ML` | =1: AMD's ML frame generation (4.0.x) accepts any GPU (AMD ships it for RDNA4); =0: refuses it (FSR 3.1) |
 | `BB_FFX_FG_VERSION` | =<part of a name>: the frame generation AMD's DLL runs, from those the log lists (default: theirs) |
 | `BB_FFX_VERSION` | =<part of a name>: the upscaler AMD's FSR DLLs run, from those the log lists (default: theirs) |
+| `BB_FOV_SCALE` | =0.70..1.40 (default 1.00): 3D camera field-of-view multiplier |
 | `BB_FPS` | =uncap (default) / 90 / 60 / 30: the frame rate (the launcher's) |
 | `BB_FPS_LIMIT` | =N: frame rate limit (the launcher's) |
 | `BB_FRAME_GEN` | =fsr3 / dlss / fsr_amd (1: fsr3): frame generation |
@@ -103,6 +105,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALER` | =none / fsr3 / fsr4 / dlss / ...: the upscaler over the menu's (scripts, A/B) |
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
+| `BB_VSYNC` | =0 / 1: vertical sync off (Immediate) / on (FIFO) |
 
 ## Tuning (230)
 

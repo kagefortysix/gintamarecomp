@@ -186,7 +186,9 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     const auto depth_format = depth_id ? texture_cache.GetImage(depth_id).info.pixel_format
                                       : vk::Format::eD32SfloatS8Uint;
     EnsureUiResources(target_width, target_height, color.info.pixel_format, depth_format);
-    PrepareUiDepth(depth_id);
+    if (!is_gintama) {
+        PrepareUiDepth(depth_id);
+    }
     // Copy only the background already drawn. The subsequent menu/HUD/text draws execute
     // directly at output resolution, including frames with no scene or camera at all.
     vk::Image source = color.GetImage();

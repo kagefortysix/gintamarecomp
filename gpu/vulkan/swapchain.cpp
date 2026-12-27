@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "vulkan/swapchain.h"
 #include "shim/bb_env.h"
+#include "bbport_settings.h"
 #include "render/vk_low_latency.h"
 
 #include <algorithm>
@@ -79,11 +80,31 @@ void Swapchain::ChooseFormat() {
 
 void Swapchain::ChoosePresentMode() {
     const auto [result, modes] = instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
-    present_mode = RequestedPresentMode();
+    const char* env_mode = bb_env("BB_PRESENT_MODE");
+    const bool want_vsync = BbSettings::Get().vsync.load(std::memory_order_relaxed);
+    applied_vsync = want_vsync;
+    if (env_mode && env_mode[0]) {
+        present_mode = RequestedPresentMode();
+    } else {
+        present_mode = want_vsync ? vk::PresentModeKHR::eFifo : vk::PresentModeKHR::eImmediate;
+    }
+    if (result != vk::Result::eSuccess || !std::ranges::contains(modes, present_mode)) {
+        // FIFO is always there. Immediate (or FIFO Relaxed) falls back to Mailbox when available
+        // before FIFO so unlocked / late frames are not unnecessarily throttled.
+        const bool mailbox = result == vk::Result::eSuccess &&
+                             (present_mode == vk::PresentModeKHR::eFifoRelaxed ||
+                              present_mode == vk::PresentModeKHR::eImmediate) &&
+                             std::ranges::contains(modes, vk::PresentModeKHR::eMailbox);
+        const auto fallback = mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
+        LOG_WARNING(Render_Vulkan, "Present mode {} is not supported, using {}",
+                    vk::to_string(present_mode), vk::to_string(fallback));
+        present_mode = fallback;
+    }
 #ifdef _WIN32
     // NVIDIA on Windows: Mailbox held vkAcquireNextImageKHR ~100 ms whenever the GPU was busy,
     // then showed three frames at once (GTX 1050 laptop: presents 3 in a row, gaps of 100-160 ms);
     // FIFO showed every frame as it came at the same frame rate. BB_NVIDIA_MAILBOX=1 keeps Mailbox.
+    // Applied after unsupported-mode fallback so an Immediate -> Mailbox fallback is covered too.
     if (present_mode == vk::PresentModeKHR::eMailbox && instance.GetVendorID() == 0x10DE &&
         !bb_env("BB_NVIDIA_MAILBOX")) {
         std::printf("Swapchain: Mailbox -> FIFO on NVIDIA (Windows: Mailbox shows frames in "
@@ -91,18 +112,14 @@ void Swapchain::ChoosePresentMode() {
         present_mode = vk::PresentModeKHR::eFifo;
     }
 #endif
-    if (result != vk::Result::eSuccess || !std::ranges::contains(modes, present_mode)) {
-        // FIFO is always there. FIFO Relaxed (not on Mesa's Wayland surfaces) falls back to
-        // Mailbox, which also presents a late frame at once instead of locking to half the
-        // refresh rate as FIFO does.
-        const bool mailbox = result == vk::Result::eSuccess &&
-                             present_mode == vk::PresentModeKHR::eFifoRelaxed &&
-                             std::ranges::contains(modes, vk::PresentModeKHR::eMailbox);
-        const auto fallback = mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
-        LOG_WARNING(Render_Vulkan, "Present mode {} is not supported, using {}",
-                    vk::to_string(present_mode), vk::to_string(fallback));
-        present_mode = fallback;
+}
+
+bool Swapchain::NeedsPresentModeUpdate() const {
+    const char* env_mode = bb_env("BB_PRESENT_MODE");
+    if (env_mode && env_mode[0]) {
+        return false;
     }
+    return applied_vsync != BbSettings::Get().vsync.load(std::memory_order_relaxed);
 }
 
 void Swapchain::QuerySurface() {
@@ -236,6 +253,7 @@ void Swapchain::DestroyResources() {
 }
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
+    ChoosePresentMode();
     LOG_DEBUG(Render_Vulkan, "Recreating the swapchain: {}x{}, HDR {}", width_, height_, use_hdr);
     Create(width_, height_);
 }

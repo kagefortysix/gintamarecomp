@@ -11,6 +11,7 @@
 
 // Settings: what players and the launchers set (the menu, bbport.ini and the launcher write most of them).
 BB_ENV(BB_ANISO, SETTING, "=N: anisotropic filtering of scene textures (default 16)")
+BB_ENV(BB_ASPECT_RATIO, SETTING, "=auto / 4:3 / 16:10 / 16:9 / 21:9 / 32:9: output aspect ratio")
 BB_ENV(BB_ASYNC_PIPELINES, SETTING, "=0: new pipelines of passes drawn every frame compiled at once instead of skipping a draw for a frame or two")
 BB_ENV(BB_AUTO_RENDER_RES, SETTING, "=1: render resolution picked from the measured frame rate")
 BB_ENV(BB_BBSC, SETTING, "=1: seamless co-op (BBSC), the launcher's co-op switch")
@@ -27,6 +28,7 @@ BB_ENV(BB_DLSS, SETTING, "=0: no DLSS even on NVIDIA RTX")
 BB_ENV(BB_DMEM_EXTRA_MB, SETTING, "=N (0-2048, default 512): direct memory beyond the PS4's for the port's extras")
 BB_ENV(BB_DMEM_MB, SETTING, "=N: the game's direct memory size in MiB (PS4: 5056; raised for high resolutions and large heaps)")
 BB_ENV(BB_EVDEV_TOUCHPAD, SETTING, "=0: no DualSense/DualShock touchpad through evdev")
+BB_ENV(BB_FOV_SCALE, SETTING, "=0.70..1.40 (default 1.00): 3D camera field-of-view multiplier")
 BB_ENV(BB_FPS, SETTING, "=uncap (default) / 90 / 60 / 30: the frame rate (the launcher's)")
 BB_ENV(BB_FPS_LIMIT, SETTING, "=N: frame rate limit (the launcher's)")
 BB_ENV(BB_FRAME_GEN, SETTING, "=fsr3 / dlss / fsr_amd (1: fsr3): frame generation")
@@ -101,6 +103,7 @@ BB_ENV(BB_UPNP, SETTING, "=1: UPnP port forwarding for online play")
 BB_ENV(BB_UPSCALER, SETTING, "=none / fsr3 / fsr4 / dlss / ...: the upscaler over the menu's (scripts, A/B)")
 BB_ENV(BB_UPSCALE_PRESET, SETTING, "the upscaler quality preset (the menu's)")
 BB_ENV(BB_USER_NAME, SETTING, "the PS4 user name (default Hunter)")
+BB_ENV(BB_VSYNC, SETTING, "=0 / 1: vertical sync off (Immediate) / on (FIFO)")
 
 // Tuning: defaults to change on a machine where they misbehave, workarounds, A/B switches of fixes.
 BB_ENV(BB_ADB, TUNING, "path of adb for BB_APP0_ADB (default: adb)")
