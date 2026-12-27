@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <cpuid.h>
 #include "runtime.h"
+#include "runtime_cheats.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
 #include "../gpu/shim/gintama_launcher.h"
@@ -776,16 +777,18 @@ int main(int argc, char **argv) {
             if (!executable) fail("native function is not executable");
         }
     }
-    image = allocate(round_page(size));
+    const size_t image_alloc_size = round_page(size);
+    image = allocate(image_alloc_size + page_size);
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    char title[128]="Gintama Rumble", serial[16]="UNKNOWN", app_ver[16]="01.00", sfo[4096];
+    uint32_t attributes=0;
+    snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
+    sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+    sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+    sfo_value(sfo,"APP_VER",app_ver,sizeof(app_ver),NULL);
+    sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
     if (!cpu_only) {
-        char title[128]="Gintama Rumble", serial[16]="UNKNOWN", sfo[4096];
-        uint32_t attributes=0;
-        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
-        sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
-        sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
-        sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,lcfg.win_width,lcfg.win_height};
@@ -841,14 +844,28 @@ int main(int argc, char **argv) {
     patch_guest_tls(segments, ns);
 #endif
     protect(traps, round_page((import_count + 1) * 32), 5);
-    protect(image, round_page(size), 0);
+    protect(image, image_alloc_size, 0);
+    protect(image + image_alloc_size, page_size, 7);
     int executable_entry = 0;
+    size_t text_size = 0;
     for (uint64_t i = 0; i < ns; ++i) {
         protect(image + segments[i].address, round_page(segments[i].size), (unsigned)segments[i].flags);
+        if ((segments[i].flags & 1) && segments[i].address == 0 && segments[i].size > text_size)
+            text_size = (size_t)segments[i].size;
         if ((segments[i].flags & 1) && entry >= segments[i].address && entry - segments[i].address < segments[i].size)
             executable_entry = 1;
     }
     if (!executable_entry) fail("entry is not executable");
+    RuntimeCheatSegment cheat_segs[64];
+    size_t cheat_seg_count = ns < 64 ? (size_t)ns : 64;
+    for (size_t i = 0; i < cheat_seg_count; ++i) {
+        cheat_segs[i].address = segments[i].address;
+        cheat_segs[i].size = segments[i].size;
+        cheat_segs[i].flags = (unsigned)segments[i].flags;
+    }
+    runtime_cheats_init(image, (size_t)size, text_size, cheat_segs, cheat_seg_count,
+                        image + image_alloc_size, page_size,
+                        serial, app_ver, user_dir ? user_dir : "user");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     runtime_net_image_ready((uintptr_t)image, size); /* online game modules (BBSC) hook it now */
     if (native_libc) {

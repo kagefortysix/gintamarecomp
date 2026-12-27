@@ -5,6 +5,7 @@
 // from the user's own dump (<game_dir>/sce_sys/pic1.png and icon0.png) via FFmpeg.
 #include "gintama_launcher.h"
 #include "bbport_trophy_data.h"
+#include "../../src/runtime_cheats.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1284,7 +1285,7 @@ void DrawBackdrop(ImDrawList* dl, int ww, int wh, const GfxTex& bg, bool dim_for
 
 bool DrawSidebarNavItem(const char* label, bool active) {
     const float w = ImGui::GetContentRegionAvail().x;
-    const float h = 34.0f;
+    const float h = 30.0f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImVec2 p1(p0.x + w, p0.y + h);
 
@@ -1712,6 +1713,355 @@ struct TrophyManager {
     }
 };
 
+struct CheatUiRow {
+    std::string id;
+    std::string name;
+    std::string description;
+    bool is_custom = false;
+    bool enabled = false;
+    std::string source_file;
+};
+
+struct CheatUiManager {
+    static constexpr const char* kSupportedTids[3] = {"CUSA08201", "CUSA08278", "CUSA08279"};
+    static constexpr const char* kTidLabels[3] = {
+        "CUSA08201 (JP AV)",
+        "CUSA08278 (Asia EN)",
+        "CUSA08279 (Asia CN/KR)",
+    };
+
+    int selected_tid_idx = 1; // defaults to active game dump Title ID
+    fs::path cheats_dir;
+    fs::path state_file;
+    std::vector<CheatUiRow> rows;
+    int custom_file_count = 0;
+
+    std::string SelectedTid() const {
+        return kSupportedTids[std::clamp(selected_tid_idx, 0, 2)];
+    }
+
+    void SelectByTitleId(const std::string& tid) {
+        for (int i = 0; i < 3; ++i) {
+            if (tid == kSupportedTids[i]) {
+                selected_tid_idx = i;
+                return;
+            }
+        }
+    }
+
+    static std::string MakeUniqueCustomId(const char* prefix, const std::string& filename,
+                                          int file_entry_idx, const std::string& name,
+                                          const std::vector<CheatUiRow>& existing) {
+        char buf[48] = "";
+        runtime_cheats_format_custom_id(prefix, filename.c_str(), file_entry_idx, name.c_str(),
+                                        buf, sizeof(buf));
+        std::string id(buf);
+        auto exists = [&](const std::string& cand) {
+            for (const auto& r : existing) if (r.id == cand) return true;
+            return false;
+        };
+        if (!exists(id)) return id;
+        const std::string base = id;
+        for (int suffix = 2; suffix < 1000; ++suffix) {
+            std::string suf = "_" + std::to_string(suffix);
+            size_t blen = base.size();
+            if (blen + suf.size() >= sizeof(buf)) blen = sizeof(buf) - 1 - suf.size();
+            std::string cand = base.substr(0, blen) + suf;
+            if (!exists(cand)) return cand;
+        }
+        return id;
+    }
+
+    static size_t FindXmlTag(const std::string& text, const char* tag_name, size_t start) {
+        const size_t tlen = std::strlen(tag_name);
+        size_t pos = start;
+        while ((pos = text.find('<', pos)) != std::string::npos) {
+            if (pos + 1 + tlen < text.size() &&
+                text.compare(pos + 1, tlen, tag_name) == 0) {
+                const unsigned char nxt = static_cast<unsigned char>(text[pos + 1 + tlen]);
+                if (std::isspace(nxt) || nxt == '>' || nxt == '/') return pos;
+            }
+            ++pos;
+        }
+        return std::string::npos;
+    }
+
+    static std::string XmlAttr(const std::string& tag, const char* attr) {
+        const size_t alen = std::strlen(attr);
+        size_t pos = 0;
+        while (pos < tag.size()) {
+            size_t hit = tag.find(attr, pos);
+            if (hit == std::string::npos) return {};
+            if (hit > 0 && !std::isspace(static_cast<unsigned char>(tag[hit - 1]))) {
+                pos = hit + alen;
+                continue;
+            }
+            size_t q = hit + alen;
+            while (q < tag.size() && std::isspace(static_cast<unsigned char>(tag[q]))) ++q;
+            if (q >= tag.size() || tag[q] != '=') { pos = hit + alen; continue; }
+            ++q;
+            while (q < tag.size() && std::isspace(static_cast<unsigned char>(tag[q]))) ++q;
+            if (q >= tag.size() || (tag[q] != '"' && tag[q] != '\'')) { pos = hit + alen; continue; }
+            const char quote = tag[q++];
+            size_t end = tag.find(quote, q);
+            if (end == std::string::npos) return {};
+            return tag.substr(q, end - q);
+        }
+        return {};
+    }
+
+    static size_t JsonSkipString(const std::string& s, size_t pos, size_t end) {
+        if (pos >= end || s[pos] != '"') return std::string::npos;
+        ++pos;
+        while (pos < end) {
+            if (s[pos] == '\\') { pos += 2; continue; }
+            if (s[pos] == '"') return pos;
+            ++pos;
+        }
+        return std::string::npos;
+    }
+
+    static size_t JsonFindMatching(const std::string& s, size_t open, size_t end, char open_ch, char close_ch) {
+        if (open >= end || s[open] != open_ch) return std::string::npos;
+        int depth = 0;
+        size_t p = open;
+        while (p < end) {
+            if (s[p] == '"') {
+                size_t q = JsonSkipString(s, p, end);
+                if (q == std::string::npos) return std::string::npos;
+                p = q + 1;
+                continue;
+            }
+            if (s[p] == open_ch) ++depth;
+            else if (s[p] == close_ch && --depth == 0) return p;
+            ++p;
+        }
+        return std::string::npos;
+    }
+
+    static size_t JsonObjPropValue(const std::string& s, size_t obj_start, size_t obj_end, const char* key) {
+        const size_t klen = std::strlen(key);
+        if (obj_start >= obj_end || s[obj_start] != '{') return std::string::npos;
+        size_t p = obj_start + 1;
+        int depth = 0;
+        while (p < obj_end) {
+            if (s[p] == '"') {
+                size_t q = JsonSkipString(s, p, obj_end);
+                if (q == std::string::npos) return std::string::npos;
+                if (depth == 0) {
+                    size_t after = q + 1;
+                    while (after < obj_end && std::isspace(static_cast<unsigned char>(s[after]))) ++after;
+                    if (after < obj_end && s[after] == ':') {
+                        if (q - (p + 1) == klen && s.compare(p + 1, klen, key) == 0) {
+                            ++after;
+                            while (after < obj_end && std::isspace(static_cast<unsigned char>(s[after]))) ++after;
+                            return after < obj_end ? after : std::string::npos;
+                        }
+                    }
+                }
+                p = q + 1;
+                continue;
+            }
+            if (s[p] == '{' || s[p] == '[') ++depth;
+            else if (s[p] == '}' || s[p] == ']') --depth;
+            ++p;
+        }
+        return std::string::npos;
+    }
+
+    static std::string JsonObjStrField(const std::string& s, size_t obj_start, size_t obj_end, const char* key) {
+        size_t val = JsonObjPropValue(s, obj_start, obj_end, key);
+        if (val == std::string::npos || val >= obj_end || s[val] != '"') return {};
+        std::string out;
+        size_t p = val + 1;
+        while (p < obj_end && s[p] != '"') {
+            if (s[p] == '\\' && p + 1 < obj_end) ++p;
+            out.push_back(s[p++]);
+        }
+        if (p >= obj_end || s[p] != '"') return {};
+        return out;
+    }
+
+    void Refresh(const std::string& user_dir) {
+        rows.clear();
+        custom_file_count = 0;
+        const std::string tid = SelectedTid();
+        fs::path uroot = user_dir.empty() ? (ExeDir() / "user") : fs::path(user_dir);
+        cheats_dir = uroot / "cheats";
+        state_file = cheats_dir / (tid + "_enabled.ini");
+
+        std::unordered_map<std::string, bool> saved;
+        if (std::ifstream f(state_file); f) {
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+                auto eq = line.find('=');
+                if (eq != std::string::npos) {
+                    saved[line.substr(0, eq)] = std::atoi(line.substr(eq + 1).c_str()) != 0;
+                }
+            }
+        }
+
+        // 1. Built-in verified AOB cheats (supported on CUSA08201, CUSA08278, and CUSA08279).
+        const int bn = runtime_cheats_builtin_count();
+        for (int i = 0; i < bn; ++i) {
+            RuntimeCheatInfo info{};
+            if (!runtime_cheats_builtin_info(i, &info)) continue;
+            CheatUiRow r;
+            r.id = info.id;
+            r.name = info.name;
+            r.description = info.description;
+            r.is_custom = false;
+            r.enabled = saved.contains(r.id) ? saved[r.id] : false;
+            rows.push_back(std::move(r));
+        }
+
+        // 2. Scan custom GoldHEN .shn / .json cheat files matching this Title ID.
+        std::error_code ec;
+        if (fs::is_directory(cheats_dir, ec) && !ec) {
+            std::vector<fs::path> files;
+            for (const auto& entry : fs::directory_iterator(cheats_dir, fs::directory_options::skip_permission_denied, ec)) {
+                std::error_code eec;
+                if (!entry.is_regular_file(eec) || eec) continue;
+                std::string ext = entry.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                if (ext == ".shn" || ext == ".json") files.push_back(entry.path());
+            }
+            std::sort(files.begin(), files.end());
+            for (const auto& fp : files) {
+                std::ifstream in(fp, std::ios::binary);
+                if (!in) continue;
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::string fname = fp.filename().string();
+                std::string ext = fp.extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+
+                if (ext == ".shn") {
+                    size_t tr = FindXmlTag(text, "Trainer", 0);
+                    std::string cusa;
+                    if (tr != std::string::npos) {
+                        size_t tre = text.find('>', tr);
+                        if (tre != std::string::npos) cusa = XmlAttr(text.substr(tr, tre - tr + 1), "Cusa");
+                    }
+                    if (!cusa.empty()) {
+                        if (cusa != tid) continue;
+                    } else if (fname.rfind(tid, 0) != 0) {
+                        continue;
+                    }
+                    ++custom_file_count;
+                    size_t pos = 0;
+                    int file_entry_idx = 0;
+                    while ((pos = FindXmlTag(text, "Cheat", pos)) != std::string::npos) {
+                        size_t te = text.find('>', pos);
+                        if (te == std::string::npos) break;
+                        std::string tag = text.substr(pos, te - pos + 1);
+                        std::string nm = XmlAttr(tag, "Text");
+                        std::string ds = XmlAttr(tag, "Description");
+                        if (!nm.empty()) {
+                            CheatUiRow r;
+                            r.id = MakeUniqueCustomId("shn", fname, file_entry_idx++, nm, rows);
+                            r.name = nm;
+                            r.description = ds.empty() ? ("Custom GoldHEN .shn (" + fname + ")") : ds;
+                            r.is_custom = true;
+                            r.source_file = fname;
+                            r.enabled = saved.contains(r.id) ? saved[r.id] : false;
+                            rows.push_back(std::move(r));
+                        }
+                        pos = te + 1;
+                    }
+                } else if (ext == ".json") {
+                    size_t root = text.find('{');
+                    size_t root_end = (root != std::string::npos)
+                                          ? JsonFindMatching(text, root, text.size(), '{', '}')
+                                          : std::string::npos;
+                    if (root == std::string::npos || root_end == std::string::npos) continue;
+                    std::string cid = JsonObjStrField(text, root, root_end, "id");
+                    if (!cid.empty()) {
+                        if (cid != tid) continue;
+                    } else if (fname.rfind(tid, 0) != 0) {
+                        continue;
+                    }
+                    ++custom_file_count;
+                    size_t mods_val = JsonObjPropValue(text, root, root_end, "mods");
+                    if (mods_val == std::string::npos || text[mods_val] != '[') continue;
+                    size_t mods_end = JsonFindMatching(text, mods_val, root_end, '[', ']');
+                    if (mods_end == std::string::npos) continue;
+
+                    size_t pos = mods_val + 1;
+                    int file_entry_idx = 0;
+                    while (pos < mods_end) {
+                        while (pos < mods_end && text[pos] != '{') {
+                            if (text[pos] == '"') {
+                                size_t q = JsonSkipString(text, pos, mods_end);
+                                if (q == std::string::npos) { pos = mods_end; break; }
+                                pos = q + 1;
+                            } else {
+                                ++pos;
+                            }
+                        }
+                        if (pos >= mods_end) break;
+                        size_t mod_end = JsonFindMatching(text, pos, mods_end, '{', '}');
+                        if (mod_end == std::string::npos) break;
+
+                        std::string nm = JsonObjStrField(text, pos, mod_end, "name");
+                        size_t mem_val = JsonObjPropValue(text, pos, mod_end, "memory");
+                        size_t arr_end = (mem_val != std::string::npos && text[mem_val] == '[')
+                                             ? JsonFindMatching(text, mem_val, mod_end, '[', ']')
+                                             : std::string::npos;
+                        if (!nm.empty() && mem_val != std::string::npos && arr_end != std::string::npos) {
+                            CheatUiRow r;
+                            r.id = MakeUniqueCustomId("json", fname, file_entry_idx++, nm, rows);
+                            r.name = nm;
+                            r.description = "Custom GoldHEN .json (" + fname + ")";
+                            r.is_custom = true;
+                            r.source_file = fname;
+                            r.enabled = saved.contains(r.id) ? saved[r.id] : false;
+                            rows.push_back(std::move(r));
+                        }
+                        pos = mod_end + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    bool Save() const {
+        std::error_code ec;
+        fs::create_directories(cheats_dir, ec);
+        if (ec) return false;
+        std::ofstream f(state_file, std::ios::trunc);
+        if (!f) return false;
+        f << "# gintamarecomp cheats state for " << SelectedTid() << "\n";
+        for (const auto& r : rows) {
+            f << r.id << "=" << (r.enabled ? 1 : 0) << "\n";
+        }
+        f.flush();
+        return f.good();
+    }
+
+    bool ImportCheatFile(const fs::path& src, std::string& msg) {
+        std::error_code ec;
+        if (!fs::is_regular_file(src, ec) || ec) {
+            msg = "Selected cheat file does not exist.";
+            return false;
+        }
+        fs::create_directories(cheats_dir, ec);
+        if (ec) {
+            msg = "Failed to create cheats folder: " + ec.message();
+            return false;
+        }
+        fs::path dst = cheats_dir / src.filename();
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            msg = "Failed to import cheat file: " + ec.message();
+            return false;
+        }
+        msg = "Imported " + src.filename().string() + " into cheats folder.";
+        return true;
+    }
+};
+
 const char* XboxTagFor(const char* ps_tag) {
     if (std::strcmp(ps_tag, "L1") == 0) return "LB";
     if (std::strcmp(ps_tag, "R1") == 0) return "RB";
@@ -1949,11 +2299,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     SaveManager saves;
     saves.Refresh(st.user_dir, sfo.title_id);
     TrophyManager trophies;
+    CheatUiManager cheats;
+    cheats.SelectByTitleId(sfo.title_id);
+    cheats.Refresh(st.user_dir);
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
     UpdateChecker updater;
-    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=System, 6=Credits
+    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=Cheats, 6=System, 7=About
     int rebind_index = -1;
     int trophy_filter = 0; // 0=All, 1=Unlocked, 2=Locked
     bool show_hidden_trophies = false;
@@ -1964,6 +2317,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     std::string pending_restore_name;
     std::string trophy_status;
     bool trophy_status_err = false;
+    std::string cheat_status;
+    bool cheat_status_err = false;
     std::string status_msg;
     bool status_is_error = false;
     bool launch_play = false;
@@ -1978,10 +2333,13 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     sfo = InspectGameDir(st.game_dir);
                     ReloadArtwork(st.game_dir);
                     saves.Refresh(st.user_dir, sfo.title_id);
+                    cheats.SelectByTitleId(sfo.title_id);
+                    cheats.Refresh(st.user_dir);
                     trophies.loaded = false;
                 } else if (pick.target == 1) {
                     std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", pick.chosen.c_str());
                     saves.Refresh(st.user_dir, sfo.title_id);
+                    cheats.Refresh(st.user_dir);
                     trophies.loaded = false;
                 } else if (pick.target == 2) {
                     save_status_err = !saves.ImportFromFolder(fs::path(pick.chosen), save_status);
@@ -2000,6 +2358,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
                         trophies.EnsureIconsLoaded(renderer);
                     }
+                } else if (pick.target == 4) {
+                    cheat_status_err = !cheats.ImportCheatFile(fs::path(pick.chosen), cheat_status);
+                    cheats.Refresh(st.user_dir);
                 }
                 pick.ready = false;
             }
@@ -2117,8 +2478,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             ImGui::Spacing();
 
             // Bespoke left-accent navigation list
-            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "System", "About"};
-            for (int i = 0; i < 7; ++i) {
+            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "Cheats", "System", "About"};
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 5.0f));
+            for (int i = 0; i < 8; ++i) {
                 if (DrawSidebarNavItem(nav_labels[i], page == i)) {
                     page = i;
                     rebind_index = -1;
@@ -2127,8 +2489,10 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         if (!trophies.loaded) trophies.Refresh(st.game_dir, st.user_dir, kLanguages[st.language_idx].code);
                         trophies.EnsureIconsLoaded(renderer);
                     }
+                    if (page == 5) cheats.Refresh(st.user_dir);
                 }
             }
+            ImGui::PopStyleVar();
 
             // Bottom pinned actions in sidebar
             const float bottom_block = 92.0f;
@@ -2878,6 +3242,141 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
             } else if (page == 5) {
+                // ---- CHEATS (PER TITLE ID) ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##CheatsCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Cheats",
+                                   "Per-Title-ID cheats for CUSA08201, CUSA08278, and CUSA08279 (live toggleable in-game).");
+
+                    // Per-Title-ID selector bar
+                    for (int i = 0; i < 3; ++i) {
+                        if (i > 0) ImGui::SameLine(0.0f, 8.0f);
+                        const bool selected = (cheats.selected_tid_idx == i);
+                        const bool is_active_dump = (sfo.eboot_found && sfo.title_id == CheatUiManager::kSupportedTids[i]);
+                        if (selected) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.22f, 0.22f, 0.88f));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.26f, 0.26f, 1.0f));
+                        }
+                        std::string lbl = CheatUiManager::kTidLabels[i];
+                        if (is_active_dump) lbl += " *";
+                        lbl += "##ctid" + std::to_string(i);
+                        if (ImGui::Button(lbl.c_str(), ImVec2(0.0f, 30.0f))) {
+                            cheats.selected_tid_idx = i;
+                            cheats.Refresh(st.user_dir);
+                        }
+                        if (selected) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Spacing();
+
+                    const std::string cur_tid = cheats.SelectedTid();
+                    const bool matches_dump = (sfo.eboot_found && sfo.title_id == cur_tid);
+                    int enabled_cnt = 0;
+                    for (const auto& r : cheats.rows) if (r.enabled) ++enabled_cnt;
+                    ImGui::TextColored(matches_dump ? ImVec4(0.58f, 0.86f, 0.64f, 0.96f)
+                                                    : ImVec4(0.75f, 0.76f, 0.80f, 0.92f),
+                                       "%s  ·  %d / %zu Enabled%s",
+                                       cur_tid.c_str(), enabled_cnt, cheats.rows.size(),
+                                       matches_dump ? "  (Active Game Dump)" : "  (Saved per Title ID)");
+                    ImGui::Spacing();
+
+                    if (ImGui::Button("Enable All##Cheats")) {
+                        std::vector<bool> prev(cheats.rows.size());
+                        for (size_t i = 0; i < cheats.rows.size(); ++i) {
+                            prev[i] = cheats.rows[i].enabled;
+                            cheats.rows[i].enabled = true;
+                        }
+                        if (!cheats.Save()) {
+                            for (size_t i = 0; i < cheats.rows.size(); ++i) cheats.rows[i].enabled = prev[i];
+                            cheat_status = "Failed to save cheat state to " + cheats.state_file.string();
+                            cheat_status_err = true;
+                        } else if (cheat_status_err) {
+                            cheat_status.clear();
+                            cheat_status_err = false;
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Disable All##Cheats")) {
+                        std::vector<bool> prev(cheats.rows.size());
+                        for (size_t i = 0; i < cheats.rows.size(); ++i) {
+                            prev[i] = cheats.rows[i].enabled;
+                            cheats.rows[i].enabled = false;
+                        }
+                        if (!cheats.Save()) {
+                            for (size_t i = 0; i < cheats.rows.size(); ++i) cheats.rows[i].enabled = prev[i];
+                            cheat_status = "Failed to save cheat state to " + cheats.state_file.string();
+                            cheat_status_err = true;
+                        } else if (cheat_status_err) {
+                            cheat_status.clear();
+                            cheat_status_err = false;
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Import GoldHEN (.shn / .json)...")) {
+                        std::scoped_lock lock(pick.mu);
+                        if (!pick.pending) {
+                            pick.pending = true;
+                            pick.target = 4;
+                            static const SDL_DialogFileFilter ch_flt[] = {{"GoldHEN Cheats", "shn;json"}};
+                            SDL_ShowOpenFileDialog(OnFolderPicked, &pick, window, ch_flt, 1,
+                                                   cheats.cheats_dir.string().c_str(), false);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Open Cheats Folder")) {
+                        OpenFolderInExplorer(cheats.cheats_dir);
+                    }
+
+                    if (!cheat_status.empty()) {
+                        ImGui::Spacing();
+                        ImGui::TextColored(cheat_status_err ? ImVec4(0.95f, 0.45f, 0.45f, 1.0f)
+                                                            : ImVec4(0.58f, 0.86f, 0.64f, 1.0f),
+                                           "%s", cheat_status.c_str());
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    ImGui::BeginChild("##CheatScroll", ImVec2(0, 0), false);
+                    for (size_t i = 0; i < cheats.rows.size(); ++i) {
+                        auto& r = cheats.rows[i];
+                        ImGui::PushID(int(i));
+                        bool on = r.enabled;
+                        if (ImGui::Checkbox(r.name.c_str(), &on)) {
+                            const bool prev = r.enabled;
+                            r.enabled = on;
+                            if (!cheats.Save()) {
+                                r.enabled = prev;
+                                cheat_status = "Failed to save cheat state to " + cheats.state_file.string();
+                                cheat_status_err = true;
+                            } else if (cheat_status_err) {
+                                cheat_status.clear();
+                                cheat_status_err = false;
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (r.is_custom) {
+                            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.36f, 0.95f), "[Custom: %s]", r.source_file.c_str());
+                        } else {
+                            ImGui::TextDisabled("[%s Verified]", cur_tid.c_str());
+                        }
+                        ImGui::Indent(28.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.60f, 0.66f, 1.0f));
+                        ImGui::TextWrapped("%s", r.description.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::Unindent(28.0f);
+                        ImGui::Spacing();
+                        ImGui::PopID();
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 6) {
                 // ---- SYSTEM, PATHS & AUDIO ----
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
@@ -2892,6 +3391,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     if (ImGui::InputText("##GDir", st.game_dir, sizeof(st.game_dir))) {
                         sfo = InspectGameDir(st.game_dir);
                         ReloadArtwork(st.game_dir);
+                        if (sfo.eboot_found) cheats.SelectByTitleId(sfo.title_id);
+                        cheats.Refresh(st.user_dir);
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##G", ImVec2(102.0f, 0.0f))) {
@@ -2906,7 +3407,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::Spacing();
                     ImGui::Text("Saves & Shader Cache Folder");
                     ImGui::SetNextItemWidth(-112.0f);
-                    ImGui::InputText("##UDir", st.user_dir, sizeof(st.user_dir));
+                    if (ImGui::InputText("##UDir", st.user_dir, sizeof(st.user_dir))) {
+                        cheats.Refresh(st.user_dir);
+                    }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##U", ImVec2(102.0f, 0.0f))) {
                         std::scoped_lock lock(pick.mu);

@@ -61,6 +61,7 @@ extern "C" const unsigned char bb_font_ttf_end[];
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
 extern "C" int runtime_pad_get_prompt_mode(void);
 extern "C" void runtime_pad_set_prompt_mode(int mode);
+#include "../../src/runtime_cheats.h"
 
 
 namespace BbOverlay {
@@ -645,6 +646,46 @@ void GintamaMenu() {
         }
 
         ImGui::EndTable();
+    }
+
+    const int cheat_cnt = runtime_cheats_count();
+    if (cheat_cnt > 0) {
+        ImGui::Spacing();
+        const char* tid = runtime_cheats_title_id();
+        const char* ver = runtime_cheats_app_ver();
+        int active_cnt = 0;
+        for (int i = 0; i < cheat_cnt; ++i) {
+            RuntimeCheatInfo ci{};
+            if (runtime_cheats_get(i, &ci) && ci.enabled) ++active_cnt;
+        }
+        char hdr[96];
+        std::snprintf(hdr, sizeof(hdr), "CHEATS (%s v%s)  -  %d Active###GinCheats",
+                      (tid && tid[0]) ? tid : "Game", (ver && ver[0]) ? ver : "01.00", active_cnt);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.34f, 0.34f, 1.0f));
+        const bool open_cheats = ImGui::CollapsingHeader(hdr);
+        ImGui::PopStyleColor();
+        if (open_cheats) {
+            const float list_h = std::min(220.0f * sc, float(cheat_cnt) * 28.0f * sc + 16.0f * sc);
+            ImGui::BeginChild("##GinCheatList", ImVec2(-1.0f, list_h), ImGuiChildFlags_Borders);
+            for (int i = 0; i < cheat_cnt; ++i) {
+                RuntimeCheatInfo ci{};
+                if (!runtime_cheats_get(i, &ci)) continue;
+                bool on = ci.enabled != 0;
+                ImGui::BeginDisabled(!ci.available);
+                char cb_lbl[144];
+                std::snprintf(cb_lbl, sizeof(cb_lbl), "%s%s##gcheat_%d",
+                              ci.name, ci.is_custom ? " [Custom]" : "", i);
+                if (ImGui::Checkbox(cb_lbl, &on)) {
+                    runtime_cheats_set_enabled(i, on ? 1 : 0);
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s%s", ci.description,
+                                      ci.available ? "" : "\n(Not matched in this eboot.bin version)");
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndChild();
+        }
     }
 
     ImGui::Spacing();

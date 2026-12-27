@@ -59,6 +59,11 @@ uintptr_t runtime_thread_resolve(const char *name);
 void runtime_thread_report(void);
 void runtime_set_main_tls(const void *data, uint64_t filesz, uint64_t memsz, uint64_t align);
 void runtime_thread_attach_main(void);
+/* Pause all other active guest threads outside the guarded RIP ranges, run fn(ctx), and resume.
+ * fn(ctx) MUST NOT allocate, log, or acquire locks while guest threads are suspended. */
+int runtime_thread_with_guests_paused(int (*fn)(void *ctx), void *ctx,
+                                      const uintptr_t *guard_starts, const size_t *guard_lens,
+                                      int guard_count);
 int32_t *runtime_errno(void);
 uintptr_t runtime_sema_resolve(const char *name);
 void runtime_sema_report(void);

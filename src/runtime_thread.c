@@ -17,8 +17,15 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <asm/prctl.h>
+#include <signal.h>
+#include <ucontext.h>
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define ATTR_MAGIC UINT32_C(0x41545452)
@@ -43,7 +50,12 @@ typedef struct GuestThread {
     void *argument, *result;
     ThreadAttr attr;
     char name[32];
-    int detached, finished, joined, host_owned;
+    int detached, finished, joined, host_owned, attached;
+#ifdef _WIN32
+    DWORD win_tid;
+#else
+    int linux_tid;
+#endif
     jmp_buf exit_jump;
     struct GuestThread *next;
     unsigned char *stack_memory; /* the low stack it runs on (Windows: switched to at its start) */
@@ -86,6 +98,12 @@ static void attach(GuestThread *t) {
     t->tls_block=block; t->tcb=tcb;
     set_gs(tcb);
     current=t;
+#ifdef _WIN32
+    t->win_tid=GetCurrentThreadId();
+#else
+    t->linux_tid=(int)syscall(SYS_gettid);
+#endif
+    __atomic_store_n(&t->attached,1,__ATOMIC_RELEASE);
 }
 /* A thread's record is its ScePthread handle, and the game packs handles into 40-bit fields: the
  * owner of Bloodborne's hybrid lock (guest 0x20368c0) is masked to 0xffffffffff and then compared
@@ -282,7 +300,11 @@ static void *host_start(void *p) {
     run_guest(t);
 #endif
     runtime_thread_keys_cleanup();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    __atomic_store_n(&t->attached,0,__ATOMIC_RELEASE);
+    t->finished=1;
+    ++exited;
+    pthread_mutex_unlock(&lock);
     return t->result;
 }
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
@@ -435,6 +457,182 @@ uintptr_t runtime_thread_resolve(const char *name) {
     }
     return 0;
 }
+static int rip_in_guards(uintptr_t rip, const uintptr_t *starts, const size_t *lens, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (rip >= starts[i] && (rip - starts[i]) < lens[i]) return 1;
+    }
+    return 0;
+}
+
+#ifndef _WIN32
+static uintptr_t g_pause_guard_starts[32];
+static size_t g_pause_guard_lens[32];
+static int g_pause_guard_count;
+static int g_pause_release;
+static int g_paused_count;
+static int g_pause_rip_conflict;
+static pthread_once_t g_pause_sig_once = PTHREAD_ONCE_INIT;
+
+static void pause_signal_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)sig;
+    (void)info;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (ucontext) {
+        uintptr_t rip = (uintptr_t)((ucontext_t *)ucontext)->uc_mcontext.gregs[REG_RIP];
+        if (rip_in_guards(rip, g_pause_guard_starts, g_pause_guard_lens, g_pause_guard_count)) {
+            __atomic_store_n(&g_pause_rip_conflict, 1, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_fetch_add(&g_paused_count, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&g_pause_release, __ATOMIC_ACQUIRE) == 0) {
+        __asm__ volatile("pause");
+    }
+    __atomic_fetch_sub(&g_paused_count, 1, __ATOMIC_ACQ_REL);
+}
+
+static void install_pause_signal(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = pause_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+}
+#endif
+
+int runtime_thread_with_guests_paused(int (*fn)(void *ctx), void *ctx,
+                                      const uintptr_t *guard_starts, const size_t *guard_lens,
+                                      int guard_count) {
+    if (!fn) return 0;
+    if (guard_count < 0) guard_count = 0;
+    if (guard_count > 32) guard_count = 32;
+#ifdef _WIN32
+    const DWORD self_tid = GetCurrentThreadId();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        HANDLE handles[256];
+        int count = 0;
+        int open_failed = 0;
+        pthread_mutex_lock(&lock);
+        for (GuestThread *t = threads; t; t = t->next) {
+            if (t->finished || !__atomic_load_n(&t->attached, __ATOMIC_ACQUIRE)) continue;
+            if (t->win_tid == 0 || t->win_tid == self_tid) continue;
+            if (count >= 256) { open_failed = 1; break; }
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, t->win_tid);
+            if (!h) {
+                if (GetLastError() == ERROR_INVALID_PARAMETER) continue; /* thread just exited */
+                open_failed = 1;
+                break;
+            }
+            if (SuspendThread(h) == (DWORD)-1) {
+                CloseHandle(h);
+                if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_INVALID_PARAMETER) continue;
+                open_failed = 1;
+                break;
+            }
+            handles[count++] = h;
+        }
+        int conflict = 0;
+        if (!open_failed) {
+            for (int i = 0; i < count; ++i) {
+                CONTEXT tc;
+                memset(&tc, 0, sizeof(tc));
+                tc.ContextFlags = CONTEXT_CONTROL;
+                if (!GetThreadContext(handles[i], &tc)) {
+                    open_failed = 1;
+                    break;
+                }
+                if (rip_in_guards((uintptr_t)tc.Rip, guard_starts, guard_lens, guard_count)) {
+                    conflict = 1;
+                    break;
+                }
+            }
+        }
+        if (open_failed) {
+            for (int i = 0; i < count; ++i) {
+                ResumeThread(handles[i]);
+                CloseHandle(handles[i]);
+            }
+            pthread_mutex_unlock(&lock);
+            return 0;
+        }
+        if (conflict) {
+            for (int i = 0; i < count; ++i) {
+                ResumeThread(handles[i]);
+                CloseHandle(handles[i]);
+            }
+            pthread_mutex_unlock(&lock);
+            Sleep(1);
+            continue;
+        }
+        int rc = fn(ctx);
+        for (int i = 0; i < count; ++i) {
+            ResumeThread(handles[i]);
+            CloseHandle(handles[i]);
+        }
+        pthread_mutex_unlock(&lock);
+        return rc;
+    }
+    return 0;
+#else
+    pthread_once(&g_pause_sig_once, install_pause_signal);
+    const int self_tid = (int)syscall(SYS_gettid);
+    const pid_t pid = getpid();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        pthread_mutex_lock(&lock);
+        g_pause_guard_count = guard_count;
+        for (int i = 0; i < guard_count; ++i) {
+            g_pause_guard_starts[i] = guard_starts[i];
+            g_pause_guard_lens[i] = guard_lens[i];
+        }
+        __atomic_store_n(&g_pause_rip_conflict, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pause_release, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_paused_count, 0, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+
+        int expected = 0;
+        int send_failed = 0;
+        for (GuestThread *t = threads; t; t = t->next) {
+            if (t->finished || !__atomic_load_n(&t->attached, __ATOMIC_ACQUIRE)) continue;
+            if (t->linux_tid <= 0 || t->linux_tid == self_tid) continue;
+            if (syscall(SYS_tgkill, pid, t->linux_tid, SIGUSR1) == 0) {
+                ++expected;
+            } else if (errno != ESRCH) {
+                send_failed = 1;
+                break;
+            }
+        }
+        int timed_out = 0;
+        if (!send_failed && expected > 0) {
+            const uint64_t deadline = runtime_wait_clock() + 100000000ull; /* 100 ms */
+            while (__atomic_load_n(&g_paused_count, __ATOMIC_ACQUIRE) < expected) {
+                if (runtime_wait_clock() >= deadline) {
+                    timed_out = 1;
+                    break;
+                }
+                sched_yield();
+            }
+        }
+        int conflict = __atomic_load_n(&g_pause_rip_conflict, __ATOMIC_ACQUIRE);
+        int rc = 0;
+        if (!send_failed && !timed_out && !conflict) {
+            rc = fn(ctx);
+        }
+        __atomic_store_n(&g_pause_release, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_paused_count, __ATOMIC_ACQUIRE) > 0) {
+            sched_yield();
+        }
+        pthread_mutex_unlock(&lock);
+        if (send_failed || timed_out) return 0;
+        if (conflict) {
+            usleep(1000);
+            continue;
+        }
+        return rc;
+    }
+    return 0;
+#endif
+}
+
 void runtime_thread_report(void) {
     pthread_mutex_lock(&lock);
     printf("Runtime: guest threads created=%zu, exited=%zu, joined=%zu\n",created,exited,joined_count);
