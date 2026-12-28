@@ -472,6 +472,19 @@ SfoInfo InspectGameDir(const std::string& dir) {
     return info;
 }
 
+std::string NormalizeDirPath(std::string s) {
+    while (s.size() > 1) {
+#ifdef _WIN32
+        if (s.back() != '/' && s.back() != '\\') break;
+        if (s.size() == 3 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':') break;
+#else
+        if (s.back() != '/') break;
+#endif
+        s.pop_back();
+    }
+    return s;
+}
+
 struct LauncherState {
     char game_dir[1024] = "";
     char user_dir[1024] = "";
@@ -575,9 +588,13 @@ struct LauncherState {
             if (eq == std::string::npos) continue;
             std::string k = line.substr(0, eq);
             std::string v = line.substr(eq + 1);
-            if (k == "launcher.game_dir") std::snprintf(game_dir, sizeof(game_dir), "%s", v.c_str());
-            else if (k == "launcher.user_dir") std::snprintf(user_dir, sizeof(user_dir), "%s", v.c_str());
-            else if (k == "launcher.user_name") std::snprintf(user_name, sizeof(user_name), "%s", v.c_str());
+            if (k == "launcher.game_dir") {
+                std::string nd = NormalizeDirPath(v);
+                std::snprintf(game_dir, sizeof(game_dir), "%s", nd.c_str());
+            } else if (k == "launcher.user_dir") {
+                std::string nd = NormalizeDirPath(v);
+                std::snprintf(user_dir, sizeof(user_dir), "%s", nd.c_str());
+            } else if (k == "launcher.user_name") std::snprintf(user_name, sizeof(user_name), "%s", v.c_str());
             else if (k == "launcher.language") {
                 int code = std::atoi(v.c_str());
                 for (int i = 0; i < kLangCount; ++i) if (kLanguages[i].code == code) language_idx = i;
@@ -2233,7 +2250,139 @@ struct ModUiManager {
         return true;
     }
 
-    void Refresh(const std::string& user_dir) {
+    static bool PathContainsOrEquals(const fs::path& a, const fs::path& b) {
+        std::error_code ec1, ec2;
+        fs::path ca = fs::weakly_canonical(a, ec1);
+        fs::path cb = fs::weakly_canonical(b, ec2);
+        if (ec1 || ec2) return true; // Fail closed when canonicalization fails.
+        std::string sa = ca.generic_string();
+        std::string sb = cb.generic_string();
+#ifdef _WIN32
+        sa = ToLower(sa);
+        sb = ToLower(sb);
+#endif
+        while (sa.size() > 1 && sa.back() == '/') sa.pop_back();
+        while (sb.size() > 1 && sb.back() == '/') sb.pop_back();
+        if (sa == sb) return true;
+        if (sa == "/" || sb == "/") return true;
+        if (sb.size() > sa.size() && sb.rfind(sa + "/", 0) == 0) return true;
+        if (sa.size() > sb.size() && sa.rfind(sb + "/", 0) == 0) return true;
+        return false;
+    }
+
+    static void SeedBundledModsIfNeeded(const fs::path& mods_dir, const std::string& tid) {
+        std::error_code ec;
+        if (fs::exists(mods_dir, ec) || ec) return;
+        const fs::path exe = ExeDir();
+        const fs::path cwd = fs::current_path(ec);
+        const fs::path candidates[] = {
+            exe / "user" / "mods" / tid,
+            exe / "packaging" / "mods" / tid,
+            exe.parent_path() / "packaging" / "mods" / tid,
+            exe.parent_path().parent_path() / "packaging" / "mods" / tid,
+            cwd / "packaging" / "mods" / tid,
+        };
+        fs::path src_dir;
+        for (const auto& c : candidates) {
+            std::error_code cec;
+            if (c.empty() || !fs::is_directory(c, cec) || cec) continue;
+            if (PathContainsOrEquals(c, mods_dir)) continue;
+            src_dir = c;
+            break;
+        }
+        if (src_dir.empty()) return;
+
+        // Stage into a sibling temporary directory and rename atomically on full success,
+        // so failed copies never leave an incomplete mods_dir that blocks retries.
+        fs::path parent = mods_dir.parent_path();
+        if (parent.empty()) return;
+        fs::create_directories(parent, ec);
+        if (ec) {
+            std::fprintf(stderr, "Launcher: failed to create mods parent directory '%s': %s\n",
+                         parent.string().c_str(), ec.message().c_str());
+            return;
+        }
+        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        fs::path stage = parent / (".seed_tmp_" + tid + "_" + stamp);
+        std::error_code cleanup_ec;
+        fs::remove_all(stage, cleanup_ec);
+        fs::create_directories(stage, ec);
+        if (ec) {
+            std::fprintf(stderr, "Launcher: failed to create mods staging directory '%s': %s\n",
+                         stage.string().c_str(), ec.message().c_str());
+            return;
+        }
+
+        bool ok = true;
+        std::string err_msg;
+        fs::recursive_directory_iterator it(src_dir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            ok = false;
+            err_msg = ec.message();
+        }
+        for (fs::recursive_directory_iterator end; ok && it != end; it.increment(ec)) {
+            if (ec) {
+                ok = false;
+                err_msg = ec.message();
+                break;
+            }
+            std::error_code eec;
+            if (it->is_symlink(eec) || eec) {
+                if (eec) {
+                    ok = false;
+                    err_msg = eec.message();
+                    break;
+                }
+                if (it->is_directory(eec)) it.disable_recursion_pending();
+                continue;
+            }
+            fs::path rel = fs::relative(it->path(), src_dir, eec);
+            if (eec || rel.empty()) {
+                ok = false;
+                err_msg = eec ? eec.message() : "empty relative path";
+                break;
+            }
+            fs::path dst = stage / rel;
+            if (it->is_directory(eec) && !eec) {
+                fs::create_directories(dst, eec);
+                if (eec) {
+                    ok = false;
+                    err_msg = eec.message();
+                    break;
+                }
+            } else if (it->is_regular_file(eec) && !eec) {
+                fs::create_directories(dst.parent_path(), eec);
+                if (!eec) fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, eec);
+                if (eec) {
+                    ok = false;
+                    err_msg = eec.message();
+                    break;
+                }
+            } else if (eec) {
+                ok = false;
+                err_msg = eec.message();
+                break;
+            }
+        }
+        if (ok && ec) {
+            ok = false;
+            err_msg = ec.message();
+        }
+        if (ok) {
+            fs::rename(stage, mods_dir, ec);
+            if (ec) {
+                ok = false;
+                err_msg = ec.message();
+            }
+        }
+        if (!ok) {
+            fs::remove_all(stage, cleanup_ec);
+            std::fprintf(stderr, "Launcher: failed to seed bundled mods for %s: %s\n",
+                         tid.c_str(), err_msg.c_str());
+        }
+    }
+
+    void Refresh(const std::string& user_dir, bool allow_seed = false) {
         rows.clear();
         total_unique_files = 0;
         total_conflicts = 0;
@@ -2241,6 +2390,7 @@ struct ModUiManager {
         fs::path uroot = user_dir.empty() ? (ExeDir() / "user") : fs::path(user_dir);
         mods_dir = uroot / "mods" / tid;
         state_file = mods_dir / "mods.ini";
+        if (allow_seed) SeedBundledModsIfNeeded(mods_dir, tid);
 
         std::vector<std::string> disk_folders;
         std::error_code ec;
@@ -2699,7 +2849,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     cheats.Refresh(st.user_dir);
     ModUiManager mods;
     mods.SelectByTitleId(sfo.title_id);
-    mods.Refresh(st.user_dir);
+    mods.Refresh(st.user_dir, true);
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
@@ -2807,20 +2957,22 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             std::scoped_lock lock(pick.mu);
             if (pick.ready) {
                 if (pick.target == 0) {
-                    std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", pick.chosen.c_str());
+                    std::string chosen = NormalizeDirPath(pick.chosen);
+                    std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", chosen.c_str());
                     sfo = InspectGameDir(st.game_dir);
                     ReloadArtwork(st.game_dir);
                     saves.Refresh(st.user_dir, sfo.title_id);
                     cheats.SelectByTitleId(sfo.title_id);
                     cheats.Refresh(st.user_dir);
                     mods.SelectByTitleId(sfo.title_id);
-                    mods.Refresh(st.user_dir);
+                    mods.Refresh(st.user_dir, true);
                     trophies.loaded = false;
                 } else if (pick.target == 1) {
-                    std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", pick.chosen.c_str());
+                    std::string chosen = NormalizeDirPath(pick.chosen);
+                    std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", chosen.c_str());
                     saves.Refresh(st.user_dir, sfo.title_id);
                     cheats.Refresh(st.user_dir);
-                    mods.Refresh(st.user_dir);
+                    mods.Refresh(st.user_dir, true);
                     trophies.loaded = false;
                 } else if (pick.target == 2) {
                     save_status_err = !saves.ImportFromFolder(fs::path(pick.chosen), save_status);
@@ -2878,7 +3030,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     pkg_ui.cached_dest_checked.clear();
                     pkg_ui.open_popup_req = true;
                 } else if (pick.target == 7) {
-                    std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", pick.chosen.c_str());
+                    std::string chosen = NormalizeDirPath(pick.chosen);
+                    std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", chosen.c_str());
                 }
                 pick.ready = false;
             }
@@ -2922,6 +3075,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             if (done_now) {
                 if (pkg_ui.worker.joinable()) pkg_ui.worker.join();
                 if (ok_now && !done_dest.empty()) {
+                    done_dest = NormalizeDirPath(done_dest);
                     std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", done_dest.c_str());
                     std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", done_dest.c_str());
                     // Invalidate cached boot-linked.bin / content.bin marker so in-place patch updates re-prepare!
@@ -2940,7 +3094,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         mods.SelectByTitleId(sfo.title_id);
                     }
                     cheats.Refresh(st.user_dir);
-                    mods.Refresh(st.user_dir);
+                    mods.Refresh(st.user_dir, true);
                     trophies.loaded = false;
                     if (saved) {
                         status_msg = "Installed " + (pkg_ui.info.title_id.empty() ? "PS4 PKG" : pkg_ui.info.title_id) +
@@ -3082,7 +3236,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         trophies.EnsureIconsLoaded(renderer);
                     }
                     if (page == 5) cheats.Refresh(st.user_dir);
-                    if (page == 6) mods.Refresh(st.user_dir);
+                    if (page == 6) mods.Refresh(st.user_dir, true);
                 }
             }
             ImGui::PopStyleVar();
@@ -4029,7 +4183,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         lbl += "##mtid" + std::to_string(i);
                         if (ImGui::Button(lbl.c_str(), ImVec2(0.0f, 30.0f))) {
                             mods.selected_tid_idx = i;
-                            mods.Refresh(st.user_dir);
+                            mods.Refresh(st.user_dir, true);
                         }
                         if (selected) ImGui::PopStyleColor(2);
                     }
@@ -4244,6 +4398,13 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         cheats.Refresh(st.user_dir);
                         mods.Refresh(st.user_dir);
                     }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        std::string nd = NormalizeDirPath(st.game_dir);
+                        std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", nd.c_str());
+                        sfo = InspectGameDir(st.game_dir);
+                        if (sfo.eboot_found) mods.SelectByTitleId(sfo.title_id);
+                        mods.Refresh(st.user_dir, true);
+                    }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##G", ImVec2(102.0f, 0.0f))) {
                         bool start_pick = false;
@@ -4274,6 +4435,12 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     if (ImGui::InputText("##UDir", st.user_dir, sizeof(st.user_dir))) {
                         cheats.Refresh(st.user_dir);
                         mods.Refresh(st.user_dir);
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        std::string nd = NormalizeDirPath(st.user_dir);
+                        std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", nd.c_str());
+                        cheats.Refresh(st.user_dir);
+                        mods.Refresh(st.user_dir, true);
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##U", ImVec2(102.0f, 0.0f))) {
