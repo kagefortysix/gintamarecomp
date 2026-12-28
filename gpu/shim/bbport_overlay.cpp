@@ -649,15 +649,18 @@ void GintamaMenu() {
     }
 
     const int cheat_cnt = runtime_cheats_count();
-    if (cheat_cnt > 0) {
+    int visible_cnt = 0;
+    int active_cnt = 0;
+    for (int i = 0; i < cheat_cnt; ++i) {
+        RuntimeCheatInfo ci{};
+        if (!runtime_cheats_get(i, &ci) || ci.is_mod_bundled) continue;
+        ++visible_cnt;
+        if (ci.enabled) ++active_cnt;
+    }
+    if (visible_cnt > 0) {
         ImGui::Spacing();
         const char* tid = runtime_cheats_title_id();
         const char* ver = runtime_cheats_app_ver();
-        int active_cnt = 0;
-        for (int i = 0; i < cheat_cnt; ++i) {
-            RuntimeCheatInfo ci{};
-            if (runtime_cheats_get(i, &ci) && ci.enabled) ++active_cnt;
-        }
         char hdr[96];
         std::snprintf(hdr, sizeof(hdr), "CHEATS (%s v%s)  -  %d Active###GinCheats",
                       (tid && tid[0]) ? tid : "Game", (ver && ver[0]) ? ver : "01.00", active_cnt);
@@ -665,11 +668,11 @@ void GintamaMenu() {
         const bool open_cheats = ImGui::CollapsingHeader(hdr);
         ImGui::PopStyleColor();
         if (open_cheats) {
-            const float list_h = std::min(220.0f * sc, float(cheat_cnt) * 28.0f * sc + 16.0f * sc);
+            const float list_h = std::min(220.0f * sc, float(visible_cnt) * 28.0f * sc + 16.0f * sc);
             ImGui::BeginChild("##GinCheatList", ImVec2(-1.0f, list_h), ImGuiChildFlags_Borders);
             for (int i = 0; i < cheat_cnt; ++i) {
                 RuntimeCheatInfo ci{};
-                if (!runtime_cheats_get(i, &ci)) continue;
+                if (!runtime_cheats_get(i, &ci) || ci.is_mod_bundled) continue;
                 bool on = ci.enabled != 0;
                 ImGui::BeginDisabled(!ci.available);
                 char cb_lbl[144];

@@ -21,6 +21,7 @@ typedef struct {
     char name[96];
     char description[160];
     int is_custom;
+    int is_mod_bundled;
     int available;
     int enabled;
     uint64_t patch_offset;

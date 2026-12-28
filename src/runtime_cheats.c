@@ -802,6 +802,7 @@ static void load_shn_file(const char *path, const char *filename, const char *bu
         if (bundled_mod_name && bundled_mod_name[0]) {
             snprintf(entry.info.description, sizeof(entry.info.description),
                      "Bundled with mod \"%.120s\"", bundled_mod_name);
+            entry.info.is_mod_bundled = 1;
             entry.auto_enable = 1;
         } else {
             snprintf(entry.info.description, sizeof(entry.info.description), "%s",
@@ -994,6 +995,7 @@ static void load_json_file(const char *path, const char *filename, const char *b
             if (bundled_mod_name && bundled_mod_name[0]) {
                 snprintf(entry.info.description, sizeof(entry.info.description),
                          "Bundled with mod \"%.120s\"", bundled_mod_name);
+                entry.info.is_mod_bundled = 1;
                 entry.auto_enable = 1;
             } else {
                 snprintf(entry.info.description, sizeof(entry.info.description), "Custom GoldHEN .json cheat");
@@ -1309,6 +1311,7 @@ int runtime_cheats_builtin_info(int index, RuntimeCheatInfo *out) {
     snprintf(out->name, sizeof(out->name), "%s", kBuiltinSpecs[index].name);
     snprintf(out->description, sizeof(out->description), "%s", kBuiltinSpecs[index].description);
     out->is_custom = 0;
+    out->is_mod_bundled = 0;
     out->available = 1;
     out->enabled = 0;
     return 1;
