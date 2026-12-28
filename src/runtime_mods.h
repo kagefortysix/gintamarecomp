@@ -20,6 +20,12 @@ int runtime_mods_resolve(const char *rel_path, char *out, size_t out_size);
 int runtime_mods_active_count(void);
 size_t runtime_mods_file_count(void);
 
+/* Query active mod metadata by index (0 .. runtime_mods_active_count() - 1).
+ * Any output buffer may be NULL. Returns 1 on success, 0 if index is out of range. */
+int runtime_mods_active_info(int index, char *name_out, size_t name_sz,
+                             char *dir_out, size_t dir_sz,
+                             char *root_out, size_t root_sz);
+
 #ifdef __cplusplus
 }
 #endif

@@ -5,6 +5,7 @@
  * simultaneously) and custom per-Title-ID GoldHEN .shn / .json cheat files in <user_dir>/cheats/. */
 #define _GNU_SOURCE
 #include "runtime_cheats.h"
+#include "runtime_mods.h"
 #include "runtime.h"
 
 #include <ctype.h>
@@ -205,6 +206,7 @@ typedef struct {
     RuntimeCheatInfo info;
     int line_count;
     int partial_dirty;
+    int auto_enable;
     PatchLine lines[MAX_PATCH_LINES];
 } CheatEntry;
 
@@ -622,22 +624,23 @@ static void save_state_locked(void) {
     fclose(f);
 }
 
-static int read_saved_flag(const char *id) {
+static int read_saved_flag_opt(const char *id, int *out_val) {
     if (!g_state_path[0]) return 0;
     FILE *f = fopen(g_state_path, "r");
     if (!f) return 0;
     char line[256];
-    int val = 0;
+    int found = 0;
     size_t id_len = strlen(id);
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || line[0] == ';' || line[0] == '\n' || line[0] == '\r') continue;
         if (strncmp(line, id, id_len) == 0 && line[id_len] == '=') {
-            val = atoi(line + id_len + 1) != 0;
+            if (out_val) *out_val = atoi(line + id_len + 1) != 0;
+            found = 1;
             break;
         }
     }
     fclose(f);
-    return val;
+    return found;
 }
 
 static int cheat_id_exists(const char *id) {
@@ -751,7 +754,7 @@ static int resolve_custom_offset(uint64_t raw_off, const unsigned char *orig, si
     return 0;
 }
 
-static void load_shn_file(const char *path, const char *filename) {
+static void load_shn_file(const char *path, const char *filename, const char *bundled_mod_name) {
     char *text = read_whole_file(path, NULL);
     if (!text) return;
 
@@ -786,12 +789,24 @@ static void load_shn_file(const char *path, const char *filename) {
 
         CheatEntry entry;
         memset(&entry, 0, sizeof(entry));
-        runtime_cheats_format_custom_id("shn", filename, file_entry_idx++, name,
+        char id_src[384];
+        if (bundled_mod_name && bundled_mod_name[0]) {
+            snprintf(id_src, sizeof(id_src), "mod/%.120s/%.240s", bundled_mod_name, filename);
+        } else {
+            snprintf(id_src, sizeof(id_src), "%.360s", filename);
+        }
+        runtime_cheats_format_custom_id("shn", id_src, file_entry_idx++, name,
                                         entry.info.id, sizeof(entry.info.id));
         ensure_unique_cheat_id(entry.info.id, sizeof(entry.info.id));
         snprintf(entry.info.name, sizeof(entry.info.name), "%s", name);
-        snprintf(entry.info.description, sizeof(entry.info.description), "%s",
-                 desc[0] ? desc : "Custom GoldHEN .shn cheat");
+        if (bundled_mod_name && bundled_mod_name[0]) {
+            snprintf(entry.info.description, sizeof(entry.info.description),
+                     "Bundled with mod \"%.120s\"", bundled_mod_name);
+            entry.auto_enable = 1;
+        } else {
+            snprintf(entry.info.description, sizeof(entry.info.description), "%s",
+                     desc[0] ? desc : "Custom GoldHEN .shn cheat");
+        }
         entry.info.is_custom = 1;
 
         int all_valid = 1;
@@ -920,7 +935,7 @@ static int json_obj_str_field(const char *obj_start, const char *obj_end, const 
     return json_read_string_at(val, obj_end, out, out_sz);
 }
 
-static void load_json_file(const char *path, const char *filename) {
+static void load_json_file(const char *path, const char *filename, const char *bundled_mod_name) {
     char *text = read_whole_file(path, NULL);
     if (!text) return;
     const char *tend = text + strlen(text);
@@ -966,11 +981,23 @@ static void load_json_file(const char *path, const char *filename) {
         if (json_obj_str_field(p, mod_end, "name", name, sizeof(name)) && name[0] && mem_val && arr_end) {
             CheatEntry entry;
             memset(&entry, 0, sizeof(entry));
-            runtime_cheats_format_custom_id("json", filename, file_entry_idx++, name,
+            char id_src[384];
+            if (bundled_mod_name && bundled_mod_name[0]) {
+                snprintf(id_src, sizeof(id_src), "mod/%.120s/%.240s", bundled_mod_name, filename);
+            } else {
+                snprintf(id_src, sizeof(id_src), "%.360s", filename);
+            }
+            runtime_cheats_format_custom_id("json", id_src, file_entry_idx++, name,
                                             entry.info.id, sizeof(entry.info.id));
             ensure_unique_cheat_id(entry.info.id, sizeof(entry.info.id));
             snprintf(entry.info.name, sizeof(entry.info.name), "%s", name);
-            snprintf(entry.info.description, sizeof(entry.info.description), "Custom GoldHEN .json cheat");
+            if (bundled_mod_name && bundled_mod_name[0]) {
+                snprintf(entry.info.description, sizeof(entry.info.description),
+                         "Bundled with mod \"%.120s\"", bundled_mod_name);
+                entry.auto_enable = 1;
+            } else {
+                snprintf(entry.info.description, sizeof(entry.info.description), "Custom GoldHEN .json cheat");
+            }
             entry.info.is_custom = 1;
 
             int all_valid = 1;
@@ -1034,6 +1061,39 @@ static int cmp_str_ptr(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
     const char *sb = *(const char *const *)b;
     return strcmp(sa, sb);
+}
+
+static void load_cheats_from_dir(const char *dir_path, const char *bundled_mod_name) {
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    char *names_list[128];
+    size_t name_count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && name_count < 128) {
+        if (de->d_name[0] == '.') continue;
+        if (!ends_with_ci(de->d_name, ".shn") && !ends_with_ci(de->d_name, ".json")) continue;
+        size_t len = strlen(de->d_name) + 1;
+        char *copy = (char *)malloc(len);
+        if (copy) {
+            memcpy(copy, de->d_name, len);
+            names_list[name_count++] = copy;
+        }
+    }
+    closedir(d);
+
+    if (name_count > 1) qsort(names_list, name_count, sizeof(char *), cmp_str_ptr);
+    for (size_t i = 0; i < name_count && g_cheat_count < MAX_CHEATS; ++i) {
+        char full[2200];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, names_list[i]);
+        if (n > 0 && (size_t)n < sizeof(full)) {
+            if (ends_with_ci(names_list[i], ".shn")) {
+                load_shn_file(full, names_list[i], bundled_mod_name);
+            } else if (ends_with_ci(names_list[i], ".json")) {
+                load_json_file(full, names_list[i], bundled_mod_name);
+            }
+        }
+    }
+    for (size_t i = 0; i < name_count; ++i) free(names_list[i]);
 }
 
 void runtime_cheats_init(unsigned char *image, size_t image_size, size_t text_size,
@@ -1132,44 +1192,43 @@ void runtime_cheats_init(unsigned char *image, size_t image_size, size_t text_si
     }
 
     /* 2. Custom per-Title-ID GoldHEN .shn / .json cheat files in <user_dir>/cheats/ (sorted). */
-    DIR *d = opendir(g_cheats_dir);
-    if (d) {
-        char *names_list[128];
-        size_t name_count = 0;
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL && name_count < 128) {
-            if (de->d_name[0] == '.') continue;
-            if (!ends_with_ci(de->d_name, ".shn") && !ends_with_ci(de->d_name, ".json")) continue;
-            size_t len = strlen(de->d_name) + 1;
-            char *copy = (char *)malloc(len);
-            if (copy) {
-                memcpy(copy, de->d_name, len);
-                names_list[name_count++] = copy;
-            }
-        }
-        closedir(d);
+    load_cheats_from_dir(g_cheats_dir, NULL);
 
-        if (name_count > 1) qsort(names_list, name_count, sizeof(char *), cmp_str_ptr);
-        for (size_t i = 0; i < name_count && g_cheat_count < MAX_CHEATS; ++i) {
-            char full[2048];
-            int n = snprintf(full, sizeof(full), "%s/%s", g_cheats_dir, names_list[i]);
-            if (n > 0 && (size_t)n < sizeof(full)) {
-                if (ends_with_ci(names_list[i], ".shn")) {
-                    load_shn_file(full, names_list[i]);
-                } else if (ends_with_ci(names_list[i], ".json")) {
-                    load_json_file(full, names_list[i]);
+    /* 2b. Bundled runtime patches (.json / .shn) inside active mods (<mod>/cheats/ or patches/).
+     * Auto-enabled whenever the mod is active so mods needing small code patches work out of the
+     * box by simply dropping the mod folder into mods/<TITLE_ID>/! */
+    int active_mod_cnt = runtime_mods_active_count();
+    for (int m = 0; m < active_mod_cnt && g_cheat_count < MAX_CHEATS; ++m) {
+        char mname[260], mdir[1800], mroot[1800];
+        if (!runtime_mods_active_info(m, mname, sizeof(mname), mdir, sizeof(mdir), mroot, sizeof(mroot))) {
+            continue;
+        }
+        static const char *const kPatchSubdirs[] = {"cheats", "patches"};
+        for (size_t s = 0; s < 2 && g_cheat_count < MAX_CHEATS; ++s) {
+            char pdir[2048];
+            int n1 = snprintf(pdir, sizeof(pdir), "%s/%s", mroot, kPatchSubdirs[s]);
+            if (n1 > 0 && (size_t)n1 < sizeof(pdir)) {
+                load_cheats_from_dir(pdir, mname);
+            }
+            if (strcmp(mdir, mroot) != 0) {
+                int n2 = snprintf(pdir, sizeof(pdir), "%s/%s", mdir, kPatchSubdirs[s]);
+                if (n2 > 0 && (size_t)n2 < sizeof(pdir)) {
+                    load_cheats_from_dir(pdir, mname);
                 }
             }
         }
-        for (size_t i = 0; i < name_count; ++i) free(names_list[i]);
     }
 
-    /* 3. Apply saved enabled flags for this Title ID. */
+    /* 3. Apply saved enabled flags (or auto-enable for patches bundled inside active mods). */
     int avail_cnt = 0, enabled_cnt = 0;
     for (int i = 0; i < g_cheat_count; ++i) {
         if (g_cheats[i].info.available) {
             ++avail_cnt;
-            if (read_saved_flag(g_cheats[i].info.id)) {
+            int saved_val = 0;
+            int want_enable = read_saved_flag_opt(g_cheats[i].info.id, &saved_val)
+                                  ? saved_val
+                                  : g_cheats[i].auto_enable;
+            if (want_enable) {
                 if (apply_cheat_locked(&g_cheats[i], 1)) {
                     ++enabled_cnt;
                 }

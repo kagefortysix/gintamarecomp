@@ -44,6 +44,8 @@ static ModFileSlot *g_table = NULL;
 static size_t g_table_cap = 0;
 static size_t g_table_count = 0;
 static char g_mod_names[MAX_MODS][MOD_NAME_MAX];
+static char g_mod_dirs[MAX_MODS][1800];
+static char g_mod_roots[MAX_MODS][1800];
 static int g_active_mods = 0;
 static size_t g_conflicts = 0;
 static int g_mod_trace = 0;
@@ -68,7 +70,8 @@ static int is_metadata_filename(const char *name) {
     const char *dot = strrchr(name, '.');
     if (dot && (strcasecmp(dot, ".txt") == 0 || strcasecmp(dot, ".md") == 0 ||
                 strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0 ||
-                strcasecmp(dot, ".png") == 0)) {
+                strcasecmp(dot, ".png") == 0 || strcasecmp(dot, ".bat") == 0 ||
+                strcasecmp(dot, ".sh") == 0 || strcasecmp(dot, ".py") == 0)) {
         return 1;
     }
     return 0;
@@ -80,7 +83,9 @@ static int is_blocked_rel_path(const char *rel_lower) {
     if (strcmp(rel_lower, "eboot.bin") == 0 || strcmp(rel_lower, "mod.ini") == 0) return 1;
     if (strncmp(rel_lower, "sce_module/", 11) == 0 || strcmp(rel_lower, "sce_module") == 0) return 1;
     if (strncmp(rel_lower, "sce_sys/", 8) == 0 || strcmp(rel_lower, "sce_sys") == 0) return 1;
-    /* Ignore top-level metadata files (readme/preview images) when placed at mod root. */
+    if (strncmp(rel_lower, "cheats/", 7) == 0 || strcmp(rel_lower, "cheats") == 0) return 1;
+    if (strncmp(rel_lower, "patches/", 8) == 0 || strcmp(rel_lower, "patches") == 0) return 1;
+    /* Ignore top-level metadata/installer files when placed at mod root. */
     if (!strchr(rel_lower, '/') && is_metadata_filename(rel_lower)) return 1;
     return 0;
 }
@@ -290,7 +295,10 @@ static void walk_mod_dir_locked(const char *base_dir, const char *rel_prefix, in
         }
 
         if (is_dir_path(full)) {
-            if (strcmp(rel_lower, "sce_module") == 0 || strcmp(rel_lower, "sce_sys") == 0) continue;
+            if (strcmp(rel_lower, "sce_module") == 0 || strcmp(rel_lower, "sce_sys") == 0 ||
+                strcmp(rel_lower, "cheats") == 0 || strcmp(rel_lower, "patches") == 0) {
+                continue;
+            }
             walk_mod_dir_locked(full, rel, mod_idx, depth + 1);
         } else if (is_reg_file_path(full)) {
             if (is_blocked_rel_path(rel_lower)) continue;
@@ -310,6 +318,15 @@ static int cmp_mod_ci(const void *a, const void *b) {
     const DiscoveredMod *mb = (const DiscoveredMod *)b;
     int r = strcasecmp(ma->name, mb->name);
     return r ? r : strcmp(ma->name, mb->name);
+}
+
+static int mod_has_patch_subdir(const char *dir) {
+    char sub[1900];
+    int n1 = snprintf(sub, sizeof(sub), "%s/cheats", dir);
+    if (n1 > 0 && (size_t)n1 < sizeof(sub) && is_dir_path(sub)) return 1;
+    int n2 = snprintf(sub, sizeof(sub), "%s/patches", dir);
+    if (n2 > 0 && (size_t)n2 < sizeof(sub) && is_dir_path(sub)) return 1;
+    return 0;
 }
 
 void runtime_mods_init(const char *user_dir, const char *title_id) {
@@ -408,12 +425,17 @@ void runtime_mods_init(const char *user_dir, const char *title_id) {
         find_mod_content_root(mod_dir, title_id, 0, content_root, sizeof(content_root));
         int slot = g_active_mods;
         snprintf(g_mod_names[slot], sizeof(g_mod_names[slot]), "%s", ordered[i].name);
+        snprintf(g_mod_dirs[slot], sizeof(g_mod_dirs[slot]), "%s", mod_dir);
+        snprintf(g_mod_roots[slot], sizeof(g_mod_roots[slot]), "%s", content_root);
         size_t before = g_table_count;
         walk_mod_dir_locked(content_root, "", slot, 0);
-        if (g_table_count > before) {
+        int has_patches = mod_has_patch_subdir(content_root) ||
+                          (strcmp(content_root, mod_dir) != 0 && mod_has_patch_subdir(mod_dir));
+        if (g_table_count > before || has_patches) {
             ++g_active_mods;
-            printf("Mods (%s): [%d] %s (%zu file%s)\n", title_id, g_active_mods,
-                   ordered[i].name, g_table_count - before, (g_table_count - before == 1) ? "" : "s");
+            printf("Mods (%s): [%d] %s (%zu file%s%s)\n", title_id, g_active_mods,
+                   ordered[i].name, g_table_count - before, (g_table_count - before == 1) ? "" : "s",
+                   has_patches ? " + bundled patches" : "");
         } else {
             printf("Mods (%s): '%s' enabled but contributed 0 override files\n", title_id, ordered[i].name);
         }
@@ -494,4 +516,19 @@ size_t runtime_mods_file_count(void) {
     size_t n = g_table_count;
     pthread_rwlock_unlock(&g_mods_rwlock);
     return n;
+}
+
+int runtime_mods_active_info(int index, char *name_out, size_t name_sz,
+                             char *dir_out, size_t dir_sz,
+                             char *root_out, size_t root_sz) {
+    pthread_rwlock_rdlock(&g_mods_rwlock);
+    if (index < 0 || index >= g_active_mods) {
+        pthread_rwlock_unlock(&g_mods_rwlock);
+        return 0;
+    }
+    if (name_out && name_sz > 0) snprintf(name_out, name_sz, "%s", g_mod_names[index]);
+    if (dir_out && dir_sz > 0) snprintf(dir_out, dir_sz, "%s", g_mod_dirs[index]);
+    if (root_out && root_sz > 0) snprintf(root_out, root_sz, "%s", g_mod_roots[index]);
+    pthread_rwlock_unlock(&g_mods_rwlock);
+    return 1;
 }
