@@ -75,16 +75,21 @@ static void remove_stale_temps(const char *dir,int depth) {
 }
 
 int runtime_file_mount(const char *guest,const char *host) {
+    size_t host_len=strlen(host);
+    while (host_len>1 && host[host_len-1]=='/') --host_len;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
-        snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
+        if (host_len>=sizeof(mounts[i].host)) { pthread_mutex_unlock(&lock); return -1; }
+        memcpy(mounts[i].host,host,host_len);
+        mounts[i].host[host_len]='\0';
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
+    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || host_len>=512) { pthread_mutex_unlock(&lock); return -1; }
     snprintf(mounts[mount_count].guest,64,"%s",guest);
-    snprintf(mounts[mount_count].host,512,"%s",host);
+    memcpy(mounts[mount_count].host,host,host_len);
+    mounts[mount_count].host[host_len]='\0';
     ++mount_count;
-    if (save_path(guest)) remove_stale_temps(host,0);
+    if (save_path(guest)) remove_stale_temps(mounts[mount_count-1].host,0);
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -178,12 +183,15 @@ static int translate(const char *guest,char *out,size_t size) {
     if (trace) printf("File trace: %s -> %s\n",guest,result ? "(no mount)" : out);
     return result;
 }
-/* The PS4's file system ignores case, and the game asks for lower-case names
- * (adhoc/font/dbgfont14h.ccm): files from mods or dumps made elsewhere keep their own case.
- * After a miss, the host path is matched component by component ignoring case; true when it was
- * corrected (same length: only case differs). Only on misses: no cost for found files. */
-static int fix_case(char *path) {
+/* The PS4's file system ignores case, and the game asks for mixed-case names
+ * (Ui_eng/Common.cat vs Ui_eng/common.cat, adhoc/font/dbgfont14h.ccm): files from PKG extracts,
+ * mods or dumps made elsewhere keep their own case. After a miss, the host path is matched
+ * component by component ignoring case; true when it was corrected and fits within `cap`.
+ * Only on misses: no cost for found files. */
+static int fix_case(char *path,size_t cap) {
     if (path[0]!='/') return 0;
+    size_t in_len=strlen(path);
+    int want_dir=(in_len>1 && path[in_len-1]=='/');
     char out[1024]="", trial[1024], part[256];
     const char *p=path;
     while (*p) {
@@ -206,8 +214,16 @@ static int fix_case(char *path) {
         memcpy(out,trial,strlen(trial)+1);
         p+=len;
     }
-    if (!strcmp(out,path) || strlen(out)!=strlen(path)) return 0;
-    memcpy(path,out,strlen(out)+1);
+    if (want_dir) {
+        struct stat st;
+        if (stat(out,&st)!=0 || !S_ISDIR(st.st_mode)) return 0;
+        size_t n=strlen(out);
+        if (n+1>=sizeof(out)) return 0;
+        out[n]='/'; out[n+1]=0;
+    }
+    size_t out_len=strlen(out);
+    if (!strcmp(out,path) || out_len>=cap) return 0;
+    memcpy(path,out,out_len+1);
     return 1;
 }
 static int host_flags(int flags) {
@@ -487,7 +503,7 @@ static int menu_layout_file(const char *guest,int host) {
 int runtime_file_host_path(const char *guest,char *out,size_t size) {
     const int e=translate(guest,out,size);
     if (e) return e;
-    if (access(out,F_OK)!=0 && !fix_case(out)) return ENOENT;
+    if (access(out,F_OK)!=0 && !fix_case(out,size)) return ENOENT;
     return runtime_remote_fetch(out);
 }
 static int64_t do_open(const char *guest,int flags,int mode) {
@@ -505,7 +521,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     } else {
         if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
         host=open(current,host_flags(flags),mode ? mode : 0644);
-        if (host<0 && errno==ENOENT && !(flags&0x200) && !save_path(guest) && fix_case(current)) {
+        if (host<0 && errno==ENOENT && !(flags&0x200) && !save_path(guest) && fix_case(current,sizeof(current))) {
             if (game_path(guest) && (e=runtime_remote_fetch(current))) return -e;
             host=open(current,host_flags(flags),mode ? mode : 0644);
             snprintf(path,sizeof(path),"%s",current); // the directory listing below uses it
@@ -689,7 +705,7 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
     if (save_path(guest)) current_copy(path,sizeof(path),0);
     if (!out) return -EFAULT;
     int r=stat(path,&s) ? -errno : 0;
-    if (r==-ENOENT && !save_path(guest) && fix_case(path)) r=stat(path,&s) ? -errno : 0;
+    if (r==-ENOENT && !save_path(guest) && fix_case(path,sizeof(path))) r=stat(path,&s) ? -errno : 0;
     if (save_trace() && save_path(guest)) printf("Save trace: stat(%s) -> %d, %lld bytes\n",guest,r,r ? -1LL : (long long)s.st_size);
     if (r) return r;
     convert_stat(&s,out);
@@ -767,7 +783,7 @@ static int64_t do_access(const char *guest,int mode) {
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
     int r=access(path,mode&7) ? -errno : 0;
-    if (r==-ENOENT && !save_path(guest) && fix_case(path)) r=access(path,mode&7) ? -errno : 0;
+    if (r==-ENOENT && !save_path(guest) && fix_case(path,sizeof(path))) r=access(path,mode&7) ? -errno : 0;
     return r;
 }
 
