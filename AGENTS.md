@@ -33,11 +33,20 @@ All features, binary patches, camera hooks, and cheat AOBs must work across all 
   - `gpu/shim/gintama_launcher.cpp` — SDL3 + Dear ImGui Pre-Launch UI (Home, Display, Controls, Saves, Trophies, Cheats, System, About).
   - `gpu/shim/bbport_overlay.cpp` — In-Game Quick Settings Overlay (`Insert` / Hold `Select` / `Home`), 2-way synced with `gintama.ini` & per-Title-ID cheat state.
   - `gpu/shim/bbport_guest_memory.cpp` — Guest memory backend (default `BB_LAYER_MEMORY=1`; auto-fallback when `BB_LAYER_MEMORY=0` is requested on non-AMD GPUs).
-  - `gpu/render/raster_bind.cpp`, `gpu/render/presenter.cpp`, `gpu/vulkan/swapchain.{h,cpp}`, `gpu/upscale/` — Aspect ratio/FOV camera CB patching, live VSync swapchain recreation, FSR 3.1 / Frame Gen / DLSS.
+  - `gpu/render/raster_pipe.cpp`, `gpu/render/raster_bind.cpp`, `gpu/render/presenter.cpp`, `gpu/vulkan/swapchain.{h,cpp}`, `gpu/upscale/` — Stage A camera CB aspect/FOV patching, live VSync swapchain recreation, FSR 3.1 / Frame Gen / DLSS.
 - **Environment Variables & Tests:**
   - `gpu/shim/bb_env_vars.def` + `scripts/env_vars.py` + `docs/ENVIRONMENT.md` + `tests/test_env_vars.py`.
   - Whenever adding or editing any `BB_*` env var, regenerate `docs/ENVIRONMENT.md` via `python scripts/env_vars.py --doc` and verify `python tests/test_env_vars.py` passes.
   - `tests/test_gpu_runtime_stubs.cpp` — Add matching C stub symbols whenever `libbbgpu` calls a new `runtime_*` function.
+
+## Architecture Invariants & Gotchas
+- **Camera CB Patching & WC VRAM (`gpu/render/raster_pipe.cpp`, `raster_bind.cpp`, `vk_temporal_upscaler.cpp`):**
+  - Never read back from `constant_ring` (write-combining VRAM) on Stage B (`BindBuffers`); WC readbacks stall the GPU thread (~80 µs/draw, dropping battle FPS to ~7.6 FPS on AMD/RADV).
+  - Patch Gintama's 448-byte and 256-byte camera CBs in L1-cached host RAM on Stage A / resolve workers before dedup hashing and WC copy, using atomic release/acquire `TemporalUpscaler::GintamaProjectionScale()`.
+  - Carry 448-byte View+Proj camera slices in packet-owned `DrawPacket` storage (`packet_gintama_cams`) rather than a fixed shared ring so queued packets and resolve workers cannot wrap or race.
+- **Character HP & Multi-Region Cheat AOBs (`src/runtime_cheats.c`):**
+  - Real fighter HP lives at `[obj+0xcd0]` (MaxHP `[obj+0xccc]`) and is mutated by `Fighter::AddHP`. Do not NOP the HUD struct `vmovups` copy (it only freezes the displayed bar, corrupts HUD init if enabled before battle, and still lets the player die).
+  - Inside `Fighter::AddHP`, the `IsPlayer()` vtable slot is `+0xa38` on `v01.00` (`CUSA08201`, `CUSA08278`) and `+0xa60` on `v01.06` (`CUSA08279`) — keep that displacement byte wildcarded (`??`) in AOB signatures.
 
 ## Build & Verification Commands
 
