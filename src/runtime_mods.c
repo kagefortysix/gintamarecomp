@@ -424,7 +424,8 @@ void runtime_mods_init(const char *user_dir, const char *title_id) {
         if (n <= 0 || (size_t)n >= sizeof(mod_dir)) continue;
         find_mod_content_root(mod_dir, title_id, 0, content_root, sizeof(content_root));
         int slot = g_active_mods;
-        snprintf(g_mod_names[slot], sizeof(g_mod_names[slot]), "%s", ordered[i].name);
+        memcpy(g_mod_names[slot], ordered[i].name, sizeof(g_mod_names[slot]));
+        g_mod_names[slot][sizeof(g_mod_names[slot]) - 1] = '\0';
         snprintf(g_mod_dirs[slot], sizeof(g_mod_dirs[slot]), "%s", mod_dir);
         snprintf(g_mod_roots[slot], sizeof(g_mod_roots[slot]), "%s", content_root);
         size_t before = g_table_count;
