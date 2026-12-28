@@ -100,6 +100,10 @@ public:
     /// Gintama Rumble (Tamsoft engine): 448-byte camera constant buffer in the 4-MRT scene pass.
     void OnGintamaConstants(const float* data);
 
+    /// Gintama Rumble: 32-float View (0..15) + Proj (16..31) slice from a 448-byte camera CB
+    /// cached in host RAM (avoids reading write-combining VRAM on Stage B).
+    void OnGintamaViewProj(const float* view_proj);
+
     /// The G-buffer pass (5+ color targets): its depth is the scene depth.
     /// `x_sign`/`y_sign`: signs of the G-buffer pass's viewport x/y scale (window = ndc * scale +
     /// offset). The motion shaders take ndc as +y down the screen, so the projection's scales are

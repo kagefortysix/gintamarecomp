@@ -423,15 +423,23 @@ private:
     const Gcn::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
     struct RingBinding;
-    void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                             const Gcn::ComputeProgram* cs = nullptr);
+    using GintamaCamSlice = std::array<float, 32>;
+    static u16 AppendGintamaCamSlice(
+        boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices,
+        const float* view_proj) noexcept;
+    void CollectRingBindings(
+        const Shader::Info& stage, const PreparedDraw* prepared,
+        boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+        boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices,
+        const Gcn::ComputeProgram* cs = nullptr);
     /// Stage A (BB_COPY_SKIP_SAME): the copy shader call being posted, handed to bb:CopyFilter.
     void PostCopyFilterJob(const Shader::Info& cs, u32 groups);
     /// BB_RING_DEDUP=1: CollectRingBindings' copy of guest bytes, reusing the ring's earlier copy
     /// of the same bytes (fewer writes over the bus).
-    bool CopyRingDeduplicated(u32 index, VAddr address, u64 size, u64 alignment,
-                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
+    bool CopyRingDeduplicated(
+        u32 index, VAddr address, u64 size, u64 alignment,
+        boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+        boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices);
     void TraceRingBinding(const Shader::Info& stage, u32 index, VAddr address, u64 size,
                           bool copied, bool copyable, bool constants_in_place,
                           bool hle_candidate);
@@ -734,8 +742,9 @@ private:
         u32 size;
         u64 offset; ///< in the ring; RingPending / RingNotCopied with resolve workers
         VAddr address;
-        u32 ring;   ///< 0: stage A's constant_ring, 1 + n: resolve worker n's
-        u32 always_note; ///< resolve workers: note the read even when copied (HLE compute)
+        u32 ring;        ///< 0: stage A's constant_ring, 1 + n: resolve worker n's
+        u16 always_note; ///< resolve workers: note the read even when copied (HLE compute)
+        u16 gintama_cam_slot; ///< 1-based index in packet_gintama_cams for 448-byte camera CBs (0: none)
     };
     static constexpr u64 RingPending = ~0ull;    ///< stage A left the copy to a resolve worker
     static constexpr u64 RingNotCopied = ~1ull;  ///< the worker left it to stage B (ObtainBuffer)
@@ -745,9 +754,8 @@ private:
     [[nodiscard]] vk::Buffer RingHandle(u32 ring) const {
         return ring == 0 ? constant_ring->Handle() : worker_rings[ring - 1]->Handle();
     }
-    [[nodiscard]] const u8* RingData(u32 ring, u64 offset) const {
-        return ring == 0 ? constant_ring->Data(offset) : worker_rings[ring - 1]->Data(offset);
-    }
+    [[nodiscard]] static bool IsGintamaCameraCb(const float* src, u32 size) noexcept;
+    static bool PatchGintamaCameraCbInPlace(float* data, u32 size, float sx, float sy) noexcept;
     /// Stage A: the newest draw pipe packet that reads guest memory, hashed per granule: 256 bytes
     /// for bindings up to 4 KiB, 16 KiB up to 256 KiB, 1 MiB above (a note costs a few granules,
     /// a lookup checks all three). A collision only makes a write wait longer.
@@ -911,6 +919,8 @@ private:
     u32 num_ring_stages = 0;
     /// bbport: the vertex stream V#s of the packet being recorded (stage B; empty elsewhere).
     std::span<const Gcn::Buffer> packet_vsharps;
+    /// Packet-owned Gintama 448-byte camera View+Proj slices (stage B; alive for RunDrawPacket).
+    std::span<const GintamaCamSlice> packet_gintama_cams;
     const RingBinding* FindRingBinding(const Shader::Info& stage, u32 index) const {
         for (u32 i = 0; i < num_ring_stages; ++i) {
             if (ring_stages[i].info == &stage) {

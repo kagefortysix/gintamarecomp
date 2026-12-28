@@ -421,26 +421,35 @@ void CameraMotion::OnConstants(const float* data) {
 }
 
 void CameraMotion::OnGintamaConstants(const float* data) {
-    if (pass_has_camera || side_pass || !data) {
+    if (!data) {
         return;
     }
-    // Tamsoft 448-byte camera CB:
-    //   data[64..79] = 4x4 View matrix (row-major, right-handed -z forward; row 3 == (0,0,0,1))
-    //   data[80..95] = 4x4 OpenGL [-1,1] Projection (p00>0, p11>0, p22<-0.5, p23<0, p32=-1, p33=0)
-    if (std::abs(data[76]) > 1e-4f || std::abs(data[77]) > 1e-4f ||
-        std::abs(data[78]) > 1e-4f || std::abs(data[79] - 1.0f) > 1e-4f ||
-        data[80] < 0.1f || data[80] > 50.0f || data[85] < 0.1f || data[85] > 50.0f ||
-        data[90] > -0.5f || data[91] >= 0.0f ||
-        std::abs(data[94] + 1.0f) > 1e-4f || std::abs(data[95]) > 1e-4f) {
+    OnGintamaViewProj(data + 64);
+}
+
+void CameraMotion::OnGintamaViewProj(const float* view_proj) {
+    if (pass_has_camera || side_pass || !view_proj) {
+        return;
+    }
+    // Tamsoft 448-byte camera CB slice (data[64..95]):
+    //   view_proj[0..15]  = 4x4 View matrix (row-major, right-handed -z forward; row 3 == (0,0,0,1))
+    //   view_proj[16..31] = 4x4 OpenGL [-1,1] Projection (p00>0, p11>0, p22<-0.5, p23<0, p32=-1, p33=0)
+    const float* view = view_proj;
+    const float* proj = view_proj + 16;
+    if (std::abs(view[12]) > 1e-4f || std::abs(view[13]) > 1e-4f ||
+        std::abs(view[14]) > 1e-4f || std::abs(view[15] - 1.0f) > 1e-4f ||
+        proj[0] < 0.1f || proj[0] > 50.0f || proj[5] < 0.1f || proj[5] > 50.0f ||
+        proj[10] > -0.5f || proj[11] >= 0.0f ||
+        std::abs(proj[14] + 1.0f) > 1e-4f || std::abs(proj[15]) > 1e-4f) {
         return;
     }
     // Convert right-handed (-z forward) view to camera_motion.comp's +z forward convention by
     // negating row 2 of the view matrix.
-    std::memcpy(pass_camera.view.data(), data + 64, 8 * sizeof(float));
-    pass_camera.view[8]  = -data[72];
-    pass_camera.view[9]  = -data[73];
-    pass_camera.view[10] = -data[74];
-    pass_camera.view[11] = -data[75];
+    std::memcpy(pass_camera.view.data(), view, 8 * sizeof(float));
+    pass_camera.view[8]  = -view[8];
+    pass_camera.view[9]  = -view[9];
+    pass_camera.view[10] = -view[10];
+    pass_camera.view[11] = -view[11];
     pass_camera.inv_view = InverseAffine(pass_camera.view);
 
     static const float forced_y = [] {
@@ -451,8 +460,8 @@ void CameraMotion::OnGintamaConstants(const float* data) {
                          (BbToggle::Disabled(BbToggle::CameraYFlip) ? -1.0f : 1.0f);
     // OpenGL NDC z in [-1, 1] with w = -z_view mapped to Vulkan depth in [0, 1] with z_pos = -z_view:
     //   depth = 0.5 * (-p22 + p23 / z_pos) + 0.5 = (0.5 - 0.5 * p22) + (0.5 * p23) / z_pos.
-    pass_camera.proj = {data[80] * gbuffer_x_sign, data[85] * y_sign,
-                        0.5f - 0.5f * data[90], 0.5f * data[91]};
+    pass_camera.proj = {proj[0] * gbuffer_x_sign, proj[5] * y_sign,
+                        0.5f - 0.5f * proj[10], 0.5f * proj[11]};
     pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f &&
                         std::isfinite(pass_camera.proj[2]) && std::isfinite(pass_camera.proj[3]);
     if (!pass_camera.valid) {
@@ -460,7 +469,7 @@ void CameraMotion::OnGintamaConstants(const float* data) {
     }
     {
         static int last_sign = 0;
-        const int sign = (data[85] < 0.0f ? -2 : 2) + (gbuffer_y_sign < 0.0f ? -1 : 1);
+        const int sign = (proj[5] < 0.0f ? -2 : 2) + (gbuffer_y_sign < 0.0f ? -1 : 1);
         if (sign != last_sign) {
             last_sign = sign;
             std::printf("Camera motion (Gintama): proj x %.4f y %.4f zs %.6f zo %.6f (near %.3f), "

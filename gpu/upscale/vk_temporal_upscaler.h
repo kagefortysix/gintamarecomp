@@ -13,6 +13,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <bit>
 #include "shim/bb_env.h"
 #include <chrono>
 #include <functional>
@@ -289,6 +291,9 @@ private:
     u32 out_width = 0, out_height = 0;     ///< output size of the context
     bool context_hdr = true;
     u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets
+    /// Atomic packed {sx, sy} for GintamaProjectionScale() (safe from Stage A / workers / Stage B).
+    std::atomic<u64> gintama_proj_scale_packed{std::bit_cast<u64>(std::array<float, 2>{1.0f, 1.0f})};
+    void UpdateGintamaProjectionScale() noexcept;
     u64 ui_trigger_vs = 0x34e8a281;
     VideoCore::ImageId ldr_target{};
     VideoCore::ImageId ui_color{}, ui_depth{};

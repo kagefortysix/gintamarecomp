@@ -31,6 +31,7 @@ struct DrawPacket {
     std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS> cb_extent;
     Gcn::CbDbExtent db_extent;
     u32 num_vsharps; ///< V#s of the vertex streams, after the indirect arguments
+    u32 num_gintama_cams; ///< packet-owned Gintama 448-byte camera View+Proj slices, after vsharps
     u32 worker; ///< the resolve worker that copied constants for it (~0u: none)
     u64 ring_end; ///< constant ring position after this packet's copies
     u64 worker_ring_end; ///< the same in that worker's ring
@@ -357,9 +358,26 @@ bool RingDedupOn() {
 }
 } // namespace
 
+u16 Rasterizer::AppendGintamaCamSlice(
+    boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices,
+    const float* view_proj) noexcept {
+    for (size_t i = 0; i < cam_slices.size(); ++i) {
+        if (std::memcmp(cam_slices[i].data(), view_proj, sizeof(GintamaCamSlice)) == 0) {
+            return static_cast<u16>(i + 1);
+        }
+    }
+    if (cam_slices.size() >= cam_slices.capacity()) {
+        return 0;
+    }
+    cam_slices.emplace_back();
+    std::memcpy(cam_slices.back().data(), view_proj, sizeof(GintamaCamSlice));
+    return static_cast<u16>(cam_slices.size());
+}
+
 bool Rasterizer::CopyRingDeduplicated(
     u32 index, VAddr address, u64 size, u64 alignment,
-    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
+    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+    boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices) {
     // The last copy of each (address, size), direct-mapped; hashed with 128 bits (equal bytes).
     struct Slot {
         VAddr address = 0;
@@ -377,6 +395,17 @@ bool Rasterizer::CopyRingDeduplicated(
     }
     BB_SECTION(ARingCopy);
     memory->CopySparseMemory(address, bytes->data(), size);
+    // Gintama Rumble: patch camera CB in cached host RAM before hashing & copying into WC VRAM,
+    // so Stage B never reads back from the write-combining constant ring and deduplicates across draws.
+    bool has_gintama_cam = false;
+    if (upscaler->IsGintama() && (size == 448 || size == 256)) {
+        auto* f = reinterpret_cast<float*>(bytes->data());
+        if (IsGintamaCameraCb(f, static_cast<u32>(size))) {
+            const auto [sx, sy] = upscaler->GintamaProjectionScale();
+            PatchGintamaCameraCbInPlace(f, static_cast<u32>(size), sx, sy);
+            has_gintama_cam = (size == 448);
+        }
+    }
     const XXH128_hash_t hash = XXH3_128bits(bytes->data(), size);
     auto& slot = (*slots)[((address * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full)) >> 51];
     // The same bytes copied for another address (equal constants of other objects): by content.
@@ -408,6 +437,10 @@ bool Rasterizer::CopyRingDeduplicated(
         content_slot = slot;
         ++misses;
     }
+    const u16 gintama_cam_slot =
+        has_gintama_cam
+            ? AppendGintamaCamSlice(cam_slices, reinterpret_cast<const float*>(bytes->data()) + 64)
+            : 0;
     if (BbSections::Enabled()) {
         BbSections::ring_copies.fetch_add(1, std::memory_order_relaxed);
         BbSections::ring_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -423,13 +456,15 @@ bool Rasterizer::CopyRingDeduplicated(
         printed = now;
         hits = misses = saved = full = 0;
     }
-    out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
+    out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0, gintama_cam_slot});
     return true;
 }
 
-void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                           const Gcn::ComputeProgram* cs) {
+void Rasterizer::CollectRingBindings(
+    const Shader::Info& stage, const PreparedDraw* prepared,
+    boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+    boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS>& cam_slices,
+    const Gcn::ComputeProgram* cs) {
     BB_SECTION(ARing);
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
@@ -446,7 +481,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
         if (!source && address != 0 && RingDedupOn()) {
-            return CopyRingDeduplicated(index, address, size, alignment, out);
+            return CopyRingDeduplicated(index, address, size, alignment, out, cam_slices);
         }
         const auto offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
@@ -458,13 +493,25 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             BbSections::ring_bytes.fetch_add(size, std::memory_order_relaxed);
         }
         u8* dst = constant_ring->Data(*offset);
+        u16 gintama_cam_slot = 0;
         if (source) {
             std::memcpy(dst, source, size);
+        } else if (upscaler->IsGintama() && (size == 448 || size == 256)) {
+            float tmp[112];
+            memory->CopySparseMemory(address, reinterpret_cast<u8*>(tmp), size);
+            if (IsGintamaCameraCb(tmp, static_cast<u32>(size))) {
+                const auto [sx, sy] = upscaler->GintamaProjectionScale();
+                PatchGintamaCameraCbInPlace(tmp, static_cast<u32>(size), sx, sy);
+                if (size == 448) {
+                    gintama_cam_slot = AppendGintamaCamSlice(cam_slices, tmp + 64);
+                }
+            }
+            std::memcpy(dst, tmp, size);
         } else {
             memory->CopySparseMemory(address, dst, size);
         }
         constant_ring->Flush(*offset, size);
-        out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0});
+        out.push_back({index, static_cast<u32>(size), *offset, address, 0, 0, gintama_cam_slot});
         return true;
     };
     // Stage 2: the checks and copies of small read-only buffers go to the resolve workers; a
@@ -529,8 +576,13 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         if (resolvers && size != 0 && size <= VideoCore::BufferCache::STREAM_THRESHOLD &&
             !constants_in_place) {
+            u16 reserved_cam_slot = 0;
+            if (upscaler->IsGintama() && size == 448 && cam_slices.size() < cam_slices.capacity()) {
+                cam_slices.emplace_back();
+                reserved_cam_slot = static_cast<u16>(cam_slices.size());
+            }
             out.push_back({index, static_cast<u32>(size), RingPending, address, 0,
-                           u32(hle_candidate)});
+                           u16(hle_candidate), reserved_cam_slot});
             pending_resolve.Note(address, size, draw_pipe->NextPacket());
             continue;
         }
@@ -707,6 +759,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
         rings;
+    thread_local boost::container::static_vector<GintamaCamSlice, Shader::NUM_BUFFERS> gintama_cams;
+    gintama_cams.clear();
     u32 num_stages = 0;
     bool resolve = false; // constants left to a resolve worker
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
@@ -796,7 +850,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             }
             ring.clear();
             if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring, cs);
+                CollectRingBindings(*stage, used_prepared, ring, gintama_cams, cs);
                 for (const auto& binding : ring) {
                     resolve |= binding.offset == RingPending;
                 }
@@ -868,6 +922,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         }
     }
     size += AlignPacket(u32(vsharps.size() * sizeof(Gcn::Buffer)));
+    size += AlignPacket(u32(gintama_cams.size() * sizeof(GintamaCamSlice)));
     const u32 interval = VerifyInterval();
     const bool verify = interval && (draw_pipe->packets % interval) == 0;
     if (verify) {
@@ -893,6 +948,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.db_extent = liverpool->last_db_extent;
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
+    packet.num_gintama_cams = static_cast<u32>(gintama_cams.size());
     packet.worker = ~0u;
     packet.worker_ring_end = 0;
     out += sizeof(DrawPacket);
@@ -936,6 +992,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::memcpy(out, vsharps.data(), vsharps.size() * sizeof(Gcn::Buffer));
     out += AlignPacket(u32(vsharps.size() * sizeof(Gcn::Buffer)));
+    if (!gintama_cams.empty()) {
+        std::memcpy(out, gintama_cams.data(), gintama_cams.size() * sizeof(GintamaCamSlice));
+        out += AlignPacket(u32(gintama_cams.size() * sizeof(GintamaCamSlice)));
+    }
     if (verify) {
         std::memcpy(out, &liverpool->regs, sizeof(Gcn::Regs));
         out += sizeof(Gcn::Regs);
@@ -1058,6 +1118,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     self.packet_vsharps = {reinterpret_cast<const Gcn::Buffer*>(in), packet.num_vsharps};
     in += AlignPacket(u32(packet.num_vsharps * sizeof(Gcn::Buffer)));
+    self.packet_gintama_cams = {reinterpret_cast<const GintamaCamSlice*>(in),
+                                packet.num_gintama_cams};
+    in += AlignPacket(u32(packet.num_gintama_cams * sizeof(GintamaCamSlice)));
     if (packet.verify) {
         // The resource tables the GPU thread walked must read the same now: else a write
         // still queued here (WriteData, DMA) changed them after that thread read them.
@@ -1143,6 +1206,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     Shader::Info::num_ud_snapshots = 0;
     self.num_ring_stages = 0;
     self.packet_vsharps = {};
+    self.packet_gintama_cams = {};
     if (self.constant_ring) {
         self.constant_ring->Stamp(packet.ring_end);
     }
@@ -1160,6 +1224,23 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
     auto& ring = *self.worker_rings[worker];
     const u64 alignment = std::max<u64>(self.instance.StorageMinAlignment(),
                                         self.instance.UniformMinAlignment());
+    GintamaCamSlice* packet_cams = nullptr;
+    if (packet.num_gintama_cams != 0) {
+        u8* scan = in;
+        for (u32 i = 0; i < packet.num_stages; ++i) {
+            const auto& st = *reinterpret_cast<const PacketStage*>(scan);
+            scan += sizeof(PacketStage) + st.num_ring * sizeof(RingBinding) +
+                    AlignPacket((st.ud_size + st.flat_size) * sizeof(u32));
+        }
+        if (packet.kind == PacketKind::Dispatch || packet.kind == PacketKind::IndirectDispatch) {
+            scan += AlignPacket(sizeof(Gcn::ComputeProgram));
+        }
+        if (packet.kind == PacketKind::Indirect || packet.kind == PacketKind::IndirectDispatch) {
+            scan += AlignPacket(sizeof(IndirectDraw));
+        }
+        scan += AlignPacket(u32(packet.num_vsharps * sizeof(Gcn::Buffer)));
+        packet_cams = reinterpret_cast<GintamaCamSlice*>(scan);
+    }
     bool used_ring = false;
     for (u32 i = 0; i < packet.num_stages; ++i) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
@@ -1185,13 +1266,34 @@ void Rasterizer::ResolvePacket(void* context, u8* data, u32, u64 number, u32 wor
                 offset = ring.Allocate(size, alignment);
             }
             if (offset) {
-                self.memory->CopySparseMemory(address, ring.Data(*offset), size);
+                if (self.upscaler->IsGintama() && (size == 448 || size == 256)) {
+                    float tmp[112];
+                    self.memory->CopySparseMemory(address, reinterpret_cast<u8*>(tmp), size);
+                    if (IsGintamaCameraCb(tmp, static_cast<u32>(size))) {
+                        const auto [sx, sy] = self.upscaler->GintamaProjectionScale();
+                        PatchGintamaCameraCbInPlace(tmp, static_cast<u32>(size), sx, sy);
+                        if (size == 448 && packet_cams && binding.gintama_cam_slot != 0 &&
+                            binding.gintama_cam_slot <= packet.num_gintama_cams) {
+                            std::memcpy(packet_cams[binding.gintama_cam_slot - 1].data(), tmp + 64,
+                                        sizeof(GintamaCamSlice));
+                        } else {
+                            binding.gintama_cam_slot = 0;
+                        }
+                    } else {
+                        binding.gintama_cam_slot = 0;
+                    }
+                    std::memcpy(ring.Data(*offset), tmp, size);
+                } else {
+                    binding.gintama_cam_slot = 0;
+                    self.memory->CopySparseMemory(address, ring.Data(*offset), size);
+                }
                 ring.Flush(*offset, size);
                 binding.offset = *offset;
                 binding.ring = 1 + worker;
                 used_ring = true;
             } else {
                 binding.offset = RingNotCopied;
+                binding.gintama_cam_slot = 0;
             }
             // Read by stage B or the GPU later: a dump over it waits for the packet.
             if (!offset || binding.always_note) {

@@ -135,6 +135,7 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    UpdateGintamaProjectionScale();
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -346,6 +347,7 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_output = output;
     applied_upscaler = upscaler;
     applied_fov_scale = fov_scale;
+    UpdateGintamaProjectionScale();
     last_active = active;
     last_jitter = jitter_on;
     dispatched_last_frame = false;
@@ -713,26 +715,32 @@ bool TemporalUpscaler::Scaled() const {
            BbSettings::IsSpatial(BbSettings::Get().upscaler);
 }
 
-std::array<float, 2> TemporalUpscaler::GintamaProjectionScale() const noexcept {
-    if (!is_gintama) {
-        return {1.0f, 1.0f};
-    }
-    const float fov =
-        std::clamp(BbSettings::Get().fov_scale.load(std::memory_order_relaxed), 0.70f, 1.40f);
-    float sx = 1.0f;
-    float sy = 1.0f;
-    if (Scaled() && target_width > 0 && target_height > 0) {
-        const float aspect = float(target_width) / float(target_height);
-        constexpr float kBaseAspect = 16.0f / 9.0f;
-        if (aspect > kBaseAspect + 1e-3f) {
-            // Ultrawide (21:9, 32:9): Hor+ keeps vertical FOV and widens horizontal view.
-            sx = kBaseAspect / aspect;
-        } else if (aspect < kBaseAspect - 1e-3f) {
-            // Taller than 16:9 (16:10, 4:3): Ver+ keeps full horizontal view and expands vertically.
-            sy = aspect / kBaseAspect;
+void TemporalUpscaler::UpdateGintamaProjectionScale() noexcept {
+    std::array<float, 2> scale{1.0f, 1.0f};
+    if (is_gintama) {
+        const float fov =
+            std::clamp(BbSettings::Get().fov_scale.load(std::memory_order_relaxed), 0.70f, 1.40f);
+        float sx = 1.0f;
+        float sy = 1.0f;
+        if (Scaled() && target_width > 0 && target_height > 0) {
+            const float aspect = float(target_width) / float(target_height);
+            constexpr float kBaseAspect = 16.0f / 9.0f;
+            if (aspect > kBaseAspect + 1e-3f) {
+                // Ultrawide (21:9, 32:9): Hor+ keeps vertical FOV and widens horizontal view.
+                sx = kBaseAspect / aspect;
+            } else if (aspect < kBaseAspect - 1e-3f) {
+                // Taller than 16:9 (16:10, 4:3): Ver+ keeps full horizontal view and expands vertically.
+                sy = aspect / kBaseAspect;
+            }
         }
+        scale = {sx / fov, sy / fov};
     }
-    return {sx / fov, sy / fov};
+    gintama_proj_scale_packed.store(std::bit_cast<u64>(scale), std::memory_order_release);
+}
+
+std::array<float, 2> TemporalUpscaler::GintamaProjectionScale() const noexcept {
+    return std::bit_cast<std::array<float, 2>>(
+        gintama_proj_scale_packed.load(std::memory_order_acquire));
 }
 
 void TemporalUpscaler::RunScaled() {
