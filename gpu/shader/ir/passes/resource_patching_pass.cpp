@@ -221,6 +221,33 @@ void BindBuffer(const ResourceDiscovery& resource, Descriptors& descriptors,
 
 /// Sampling with normalized coordinates and no offsets works on a host view of any format;
 /// the rest needs the native format.
+/// True when an image_sample has a non-zero (or dynamic) texel offset. Many post-processing
+/// shaders (e.g. YEBIS 3 in Gintama Rumble) emit image_sample_o with a constant (0, 0) offset,
+/// which is a no-op and must not force a full-resolution native resolve of reduced scene proxies.
+bool HasNonZeroOffset(const IR::Inst& inst, IR::TextureInstInfo flags) {
+    if (!flags.has_offset) {
+        return false;
+    }
+    if (inst.GetOpcode() != Opcode::ImageSampleRaw) {
+        return true;
+    }
+    const IR::Inst* const body0 = inst.Arg(2).TryInst();
+    if (!body0) {
+        return true;
+    }
+    IR::Value packed = body0->Arg(0);
+    if (const IR::Inst* const cast = packed.TryInst();
+        cast && cast->GetOpcode() == Opcode::BitCastF32U32) {
+        packed = cast->Arg(0);
+    }
+    if (!packed.IsImmediate()) {
+        return true;
+    }
+    const u32 imm =
+        packed.Type() == IR::Type::F32 ? std::bit_cast<u32>(packed.F32()) : packed.U32();
+    return (imm & 0x003F3F3Fu) != 0;
+}
+
 bool IsNormalizedSample(const IR::Inst& inst, IR::TextureInstInfo flags) {
     switch (inst.GetOpcode()) {
     case Opcode::ImageSampleRaw:
@@ -232,7 +259,7 @@ bool IsNormalizedSample(const IR::Inst& inst, IR::TextureInstInfo flags) {
     case Opcode::ImageGatherDref:
     case Opcode::ImageGradient:
     case Opcode::ImageQueryLod:
-        return !flags.has_offset && !flags.is_unnormalized;
+        return !HasNonZeroOffset(inst, flags) && !flags.is_unnormalized;
     default:
         return false;
     }
@@ -289,6 +316,12 @@ void BindImage(const ResourceDiscovery& resource, const Info& info, Descriptors&
     const auto flags = inst.Flags<IR::TextureInstInfo>();
     const bool is_atomic = IsImageAtomicInstruction(inst);
     const bool is_written = inst.GetOpcode() == Opcode::ImageWrite || is_atomic;
+    bool force_unnormalized = false;
+    if (inst.GetOpcode() == Opcode::ImageSampleRaw) {
+        ::Gcn::Sampler sampler{};
+        FetchOf<::Gcn::Sampler>(resource.sharps[1]).Fetch(info.FlatUserData().data(), &sampler);
+        force_unnormalized = sampler.force_unnormalized != 0;
+    }
     ImageResource desc{
         .sharp_fetch = FetchOf<::Gcn::Image>(tsharp),
         .is_depth = bool(flags.is_depth),
@@ -296,7 +329,7 @@ void BindImage(const ResourceDiscovery& resource, const Info& info, Descriptors&
         .is_array = bool(flags.is_array),
         .is_written = is_written,
         .is_r128 = bool(flags.is_r128),
-        .needs_native = !IsNormalizedSample(inst, flags),
+        .needs_native = force_unnormalized || !IsNormalizedSample(inst, flags),
         .post_op = tsharp.post_op,
     };
     const auto image = desc.GetSharp(info);

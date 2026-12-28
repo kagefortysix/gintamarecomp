@@ -323,6 +323,9 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
                               s32(std::max(1u, original.info.size.height >> e.level)), 1};
     const vk::Offset3D reduced{s32(e.image.image_ci.extent.width),
                                s32(e.image.image_ci.extent.height), 1};
+    const bool linear_color =
+        bool(Features(original.backing->image.image_ci.format) &
+             vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
     for (auto aspect : {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
                         vk::ImageAspectFlagBits::eStencil}) {
         if (!(original.aspect_mask & aspect)) continue;
@@ -332,11 +335,14 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
             .dstSubresource = {aspect, to_native ? e.level : 0u, 0, 1},
             .dstOffsets = std::array{vk::Offset3D{}, to_native ? native : reduced},
         };
-        // Nearest preserves depth/stencil and avoids assuming linear blit support for
-        // integer G-buffer formats. FSR reconstructs color at the HDR scene boundary.
-        scheduler.Record([src,dst,region](vk::CommandBuffer cmd) {
+        // Nearest preserves depth/stencil and integer G-buffer formats; linear filtering
+        // avoids nearest-neighbor staircasing when color targets resolve/fill for post-processing.
+        const vk::Filter filter = (aspect == vk::ImageAspectFlagBits::eColor && linear_color)
+                                      ? vk::Filter::eLinear
+                                      : vk::Filter::eNearest;
+        scheduler.Record([src, dst, region, filter](vk::CommandBuffer cmd) {
             cmd.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
-                          vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+                          vk::ImageLayout::eTransferDstOptimal, region, filter);
         });
     }
     if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
