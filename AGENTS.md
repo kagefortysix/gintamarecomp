@@ -49,6 +49,14 @@ All features, binary patches, camera hooks, and cheat AOBs must work across all 
 - **Character HP & Multi-Region Cheat AOBs (`src/runtime_cheats.c`):**
   - Real fighter HP lives at `[obj+0xcd0]` (MaxHP `[obj+0xccc]`) and is mutated by `Fighter::AddHP`. Do not NOP the HUD struct `vmovups` copy (it only freezes the displayed bar, corrupts HUD init if enabled before battle, and still lets the player die).
   - Inside `Fighter::AddHP`, the `IsPlayer()` vtable slot is `+0xa38` on `v01.00` (`CUSA08201`, `CUSA08278`) and `+0xa60` on `v01.06` (`CUSA08279`) — keep that displacement byte wildcarded (`??`) in AOB signatures.
+- **FSR 3.1 Scaling & Reduced Scene Proxies (`gpu/shader/ir/passes/resource_patching_pass.cpp`, `gpu/upscale/vk_scene_resolution.cpp`, `gpu/render/pipeline_store.h`):**
+  - Gintama's YEBIS 3 post-processing shaders emit `image_sample_o` with constant `(0, 0)` offsets; `IsNormalizedSample()` ignores constant zero offsets (while keeping `needs_native = true` whenever `sampler.force_unnormalized` is set) so reduced proxies stay on-proxy instead of resolving to `1920x1080` 5× per frame.
+  - `SceneTargets::Copy()` uses `vk::Filter::eLinear` for linear-filterable color formats and keeps `eNearest` for depth/stencil and integer formats so color resolves/fills never create nearest-neighbor staircase blocks.
+  - Bump `PipelineStore::ShaderBinaryVersion` (currently `25u`) whenever changing `needs_native` or shader metadata so cached shaders rebuild cleanly.
+- **Linux Case-Sensitive FS, Mod Atlases & Overlay Cheats (`src/runtime_file.c`, `gpu/shim/bbport_button_prompts.cpp`, `gpu/shim/bbport_overlay.cpp`, `gpu/shim/gintama_launcher.cpp`):**
+  - `runtime_file_mount()` strips trailing `/` and `fix_case(path, cap)` checks capacity while preserving POSIX trailing-`/` directory semantics (regression tested in `tests/test_file_mods.c`); never revert to equal-length checks or `/app0/Ui_eng/Common.cat` → `common.cat` breaks on XFS/ext4/btrfs.
+  - `LoadGintamaFontAtlases()` scans `system/fontnew` across base `/app0/` and active mod roots and resolves `.bin`/`.gnf` files via `runtime_file_host_path()` so Xbox/Keyboard button prompts work with language mods (e.g. English mod on `CUSA08201`).
+  - Mod-bundled GoldHEN patches carry `is_mod_bundled = 1` and stay hidden from the in-game overlay Cheats checklist (matching Pre-Launch UI) while still auto-applying; built-in `packaging/mods/` seeding runs atomically only on committed directory changes (`allow_seed = true`), never on `InputText` keystrokes.
 
 ## Build & Verification Commands
 
