@@ -25,12 +25,14 @@ All features, binary patches, camera hooks, and cheat AOBs must work across all 
 - **Core Native Loader & Runtime (`src/`):**
   - `src/probe.c` — ELF/BBPROBE5 loader, segment protection, cheat engine init, launcher dispatch.
   - `src/runtime*.c` — Automatically globbed by both `gpu/CMakeLists.txt` (Windows) and `build.sh` (Linux):
-    - `src/runtime_cheats.{h,c}` — Multi-region AOB-verified live cheat engine + GoldHEN `.shn`/`.json` loader.
+    - `src/runtime_cheats.{h,c}` — Multi-region AOB-verified live cheat engine + GoldHEN `.shn`/`.json` loader (also auto-loads bundled `.json`/`.shn` patches from active mod folders).
+    - `src/runtime_mods.{h,c}` — Per-Title-ID virtual loose-file mod manager (`<user_dir>/mods/<TITLE_ID>/`, priority in `mods.ini`), hooked into `src/runtime_file.c`; built-in zero-copyright Skip Intro Logos mod lives in `packaging/mods/` (20-byte `logo_step.bin`, never 4 zero bytes).
     - `src/runtime_thread.c` — Guest thread registry + `runtime_thread_with_guests_paused` safe hot-patch synchronization.
     - `src/runtime_ult.c`, `src/runtime_ngs2.c`, `src/runtime_audio.c`, `src/runtime_pad.c`, `src/runtime_trophy.c`, `src/runtime_gintama_stubs.c`.
 - **GPU, Launcher & Overlay (`gpu/`):**
   - `gpu/games/gintama.cpp` — Gintama Rumble GPU profile (aspect ratio, camera CBs, blur pass detection).
-  - `gpu/shim/gintama_launcher.cpp` — SDL3 + Dear ImGui Pre-Launch UI (Home, Display, Controls, Saves, Trophies, Cheats, System, About).
+  - `gpu/shim/gintama_launcher.cpp` — SDL3 + Dear ImGui Pre-Launch UI (Home, Display, Controls, Saves, Trophies, Cheats, Mods, System, About) + `Install PKG...` modal.
+  - `gpu/shim/ps4_pkg_installer.{h,cpp}` — Built-in zero-passcode PS4 fPKG installer (CNT + AES-128-XTS outer PFS + PFSC via `OpenSSL::Crypto` & `miniz`, zero Sony keys); supports Base Game (`gd`) and Update Patch (`gp`) with `.gintama_pkg_stage` staging, symlink confinement, rollback, and `runtime/game_dir.txt` invalidation on in-place updates.
   - `gpu/shim/bbport_overlay.cpp` — In-Game Quick Settings Overlay (`Insert` / Hold `Select` / `Home`), 2-way synced with `gintama.ini` & per-Title-ID cheat state.
   - `gpu/shim/bbport_guest_memory.cpp` — Guest memory backend (default `BB_LAYER_MEMORY=1`; auto-fallback when `BB_LAYER_MEMORY=0` is requested on non-AMD GPUs).
   - `gpu/render/raster_pipe.cpp`, `gpu/render/raster_bind.cpp`, `gpu/render/presenter.cpp`, `gpu/vulkan/swapchain.{h,cpp}`, `gpu/upscale/` — Stage A camera CB aspect/FOV patching, live VSync swapchain recreation, FSR 3.1 / Frame Gen / DLSS.
@@ -60,7 +62,7 @@ python tests/test_env_vars.py
 ```
 
 ### Linux x64 (GCC 14 / Clang)
-- `build.sh` compiles `src/*.c` with strict `-std=c11 -Wall -Wextra -Werror` — always verify zero warnings (including `-Wunused-function` and `-Wformat-truncation`).
+- `build.sh` compiles `src/*.c` with strict `-std=c11 -Wall -Wextra -Werror` — always verify zero warnings (including `-Wunused-function` and `-Wformat-truncation`), and verify `gpu/shim/ps4_pkg_installer.cpp` + `src/runtime_mods.c` compile cleanly under GCC 14 with `OpenSSL::Crypto` (`BB_TROPHY_DECRYPT=1`) and `miniz`.
 ```bash
 CC=gcc-14 CXX=g++-14 BB_LTO=OFF bash build.sh --test
 ```
