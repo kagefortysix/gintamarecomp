@@ -5,6 +5,7 @@
 // from the user's own dump (<game_dir>/sce_sys/pic1.png and icon0.png) via FFmpeg.
 #include "gintama_launcher.h"
 #include "bbport_trophy_data.h"
+#include "ps4_pkg_installer.h"
 #include "../../src/runtime_cheats.h"
 
 #ifdef _WIN32
@@ -47,6 +48,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -1239,7 +1241,10 @@ void ApplyYorozuyaTheme() {
     c[ImGuiCol_TextDisabled] = ImVec4(0.60f, 0.60f, 0.62f, 1.00f);
     c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.07f, 0.00f);
     c[ImGuiCol_ChildBg] = ImVec4(0.08f, 0.08f, 0.09f, 0.84f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.10f, 0.12f, 0.97f);
+    c[ImGuiCol_PopupBg] = ImVec4(0.085f, 0.090f, 0.110f, 0.98f);
+    c[ImGuiCol_TitleBg] = ImVec4(0.075f, 0.080f, 0.098f, 1.00f);
+    c[ImGuiCol_TitleBgActive] = ImVec4(0.095f, 0.100f, 0.122f, 1.00f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.02f, 0.03f, 0.72f);
     c[ImGuiCol_Border] = ImVec4(0.86f, 0.84f, 0.78f, 0.16f);
     c[ImGuiCol_FrameBg] = ImVec4(0.13f, 0.13f, 0.15f, 0.92f);
     c[ImGuiCol_FrameBgHovered] = ImVec4(0.18f, 0.18f, 0.21f, 0.96f);
@@ -2699,6 +2704,84 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
 
     FolderPickResult pick;
     UpdateChecker updater;
+    struct PkgInstallUiState {
+        bool open_popup_req = false;
+        bool running = false;
+        bool finished = false;
+        bool succeeded = false;
+        bool post_processed = false;
+        bool config_saved = false;
+        fs::path pkg_path;
+        Ps4PkgInfo info;
+        char dest_dir[1024] = "";
+        std::string completed_dest;
+        std::string cached_dest_checked;
+        SfoInfo cached_dst_sfo;
+        std::string inspect_err;
+        std::string error_msg;
+        std::shared_ptr<Ps4PkgProgress> progress;
+        std::mutex res_mu;
+        std::thread worker;
+
+        void StopAndJoin() {
+            if (progress) progress->cancel_requested.store(true);
+            if (worker.joinable()) worker.join();
+            std::scoped_lock lock(res_mu);
+            running = false;
+        }
+    } pkg_ui;
+
+    auto IsSafeSingleDirName = [](const std::string& s) -> bool {
+        if (s.empty() || s.size() > 64 || s == "." || s == "..") return false;
+        for (unsigned char c : s) {
+            if (!(std::isalnum(c) || c == '-' || c == '_')) return false;
+        }
+        return true;
+    };
+
+    auto FormatSize = [](uint64_t bytes) -> std::string {
+        char buf[64];
+        if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+            std::snprintf(buf, sizeof(buf), "%.2f GB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
+        } else if (bytes >= 1024ULL * 1024ULL) {
+            std::snprintf(buf, sizeof(buf), "%.1f MB", double(bytes) / (1024.0 * 1024.0));
+        } else if (bytes >= 1024ULL) {
+            std::snprintf(buf, sizeof(buf), "%.1f KB", double(bytes) / 1024.0);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+        }
+        return buf;
+    };
+
+    auto OpenPkgPicker = [&]() {
+        bool is_running = false;
+        {
+            std::scoped_lock lock(pkg_ui.res_mu);
+            is_running = pkg_ui.running;
+        }
+        if (is_running) return;
+        bool start_pick = false;
+        {
+            std::scoped_lock lock(pick.mu);
+            if (!pick.pending) {
+                pick.pending = true;
+                pick.target = 6;
+                start_pick = true;
+            }
+        }
+        if (start_pick) {
+            static const SDL_DialogFileFilter pkg_flt[] = {{"PS4 Package", "pkg"}};
+            std::string start_dir;
+            if (!pkg_ui.pkg_path.empty()) {
+                start_dir = pkg_ui.pkg_path.parent_path().string();
+            } else if (st.game_dir[0]) {
+                start_dir = st.game_dir;
+            }
+            SDL_ShowOpenFileDialog(OnFolderPicked, &pick, window, pkg_flt, 1,
+                                   start_dir.empty() ? nullptr : start_dir.c_str(), false);
+        }
+    };
+
     int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=Cheats, 6=Mods, 7=System, 8=About
     int rebind_index = -1;
     int trophy_filter = 0; // 0=All, 1=Unlocked, 2=Locked
@@ -2763,6 +2846,39 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     mod_status_err = !mods.ImportModFolder(fs::path(pick.chosen), mod_status);
                     mods.Refresh(st.user_dir);
                     if (!mod_status_err) mods.Save();
+                } else if (pick.target == 6) {
+                    if (pkg_ui.worker.joinable()) pkg_ui.worker.join();
+                    pkg_ui.pkg_path = fs::path(pick.chosen);
+                    pkg_ui.inspect_err.clear();
+                    pkg_ui.error_msg.clear();
+                    pkg_ui.finished = false;
+                    pkg_ui.succeeded = false;
+                    pkg_ui.post_processed = false;
+                    pkg_ui.config_saved = false;
+                    pkg_ui.completed_dest.clear();
+                    pkg_ui.progress.reset();
+                    pkg_ui.info = InspectPs4Pkg(pkg_ui.pkg_path, pkg_ui.inspect_err);
+
+                    fs::path default_dest;
+                    const std::string tid = IsSafeSingleDirName(pkg_ui.info.title_id) ? pkg_ui.info.title_id : "PS4Game";
+                    if (pkg_ui.info.valid && pkg_ui.info.category == "gp" && sfo.eboot_found &&
+                        sfo.title_id == pkg_ui.info.title_id && st.game_dir[0] != '\0') {
+                        default_dest = fs::path(st.game_dir);
+                    } else if (pkg_ui.info.valid && pkg_ui.info.category == "gp" && st.game_dir[0] != '\0' &&
+                               IsSafeSingleDirName(pkg_ui.info.title_id)) {
+                        fs::path sibling = fs::path(st.game_dir).parent_path() / tid;
+                        std::error_code ec;
+                        if (fs::is_directory(sibling, ec)) default_dest = sibling;
+                    }
+                    if (default_dest.empty()) {
+                        fs::path candidate = ExeDir() / "games" / tid;
+                        default_dest = candidate;
+                    }
+                    std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", default_dest.string().c_str());
+                    pkg_ui.cached_dest_checked.clear();
+                    pkg_ui.open_popup_req = true;
+                } else if (pick.target == 7) {
+                    std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", pick.chosen.c_str());
                 }
                 pick.ready = false;
             }
@@ -2785,6 +2901,60 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 }
                 pick.failed = false;
                 pick.error.clear();
+            }
+        }
+
+        {
+            bool done_now = false;
+            bool ok_now = false;
+            std::string done_err;
+            std::string done_dest;
+            {
+                std::scoped_lock lock(pkg_ui.res_mu);
+                if (pkg_ui.finished && !pkg_ui.post_processed) {
+                    done_now = true;
+                    ok_now = pkg_ui.succeeded;
+                    done_err = pkg_ui.error_msg;
+                    done_dest = pkg_ui.completed_dest;
+                    pkg_ui.post_processed = true;
+                }
+            }
+            if (done_now) {
+                if (pkg_ui.worker.joinable()) pkg_ui.worker.join();
+                if (ok_now && !done_dest.empty()) {
+                    std::snprintf(st.game_dir, sizeof(st.game_dir), "%s", done_dest.c_str());
+                    std::snprintf(pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir), "%s", done_dest.c_str());
+                    // Invalidate cached boot-linked.bin / content.bin marker so in-place patch updates re-prepare!
+                    {
+                        fs::path out_dir = cfg->out_dir[0] ? fs::path(cfg->out_dir) : (ExeDir() / "runtime");
+                        std::error_code rm_ec;
+                        fs::remove(out_dir / "game_dir.txt", rm_ec);
+                    }
+                    const bool saved = st.SaveIni(cfg->config_path[0] ? cfg->config_path : "gintama.ini");
+                    pkg_ui.config_saved = saved;
+                    sfo = InspectGameDir(st.game_dir);
+                    ReloadArtwork(st.game_dir);
+                    saves.Refresh(st.user_dir, sfo.title_id);
+                    if (sfo.eboot_found) {
+                        cheats.SelectByTitleId(sfo.title_id);
+                        mods.SelectByTitleId(sfo.title_id);
+                    }
+                    cheats.Refresh(st.user_dir);
+                    mods.Refresh(st.user_dir);
+                    trophies.loaded = false;
+                    if (saved) {
+                        status_msg = "Installed " + (pkg_ui.info.title_id.empty() ? "PS4 PKG" : pkg_ui.info.title_id) +
+                                     (pkg_ui.info.app_ver.empty() ? "" : (" (v" + pkg_ui.info.app_ver + ")")) +
+                                     " successfully!";
+                        status_is_error = false;
+                    } else {
+                        status_msg = "Installed PKG, but failed to save gintama.ini (click Save or check permissions).";
+                        status_is_error = true;
+                    }
+                } else if (!done_err.empty()) {
+                    status_msg = done_err;
+                    status_is_error = true;
+                }
             }
         }
 
@@ -3054,13 +3224,31 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             ImGui::TextColored(status_is_error ? ImVec4(0.96f, 0.44f, 0.44f, 1.0f)
                                                                : ImVec4(0.55f, 0.88f, 0.62f, 1.0f),
                                                "%s", status_msg.c_str());
+                            ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Audio: %s",
+                                               st.audio_enabled ? "Enabled" : "Muted");
                         } else if (sfo.eboot_found) {
                             ImGui::Text("%s", st.game_dir);
+                            ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Audio: %s",
+                                               st.audio_enabled ? "Enabled" : "Muted");
                         } else {
-                            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "Select folder in System");
+                            const float col_w = ImGui::GetContentRegionAvail().x;
+                            const float gap = 6.0f;
+                            const float bw = std::max(60.0f, (col_w - gap) * 0.5f);
+                            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.79f, 0.21f, 0.20f, 1.0f));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.89f, 0.26f, 0.25f, 1.0f));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.16f, 0.16f, 1.0f));
+                            if (ImGui::Button("Install PKG##Home", ImVec2(bw, 24.0f))) {
+                                OpenPkgPicker();
+                            }
+                            ImGui::PopStyleColor(3);
+                            ImGui::SameLine(0.0f, gap);
+                            if (ImGui::Button("Folder...##Home", ImVec2(bw, 24.0f))) {
+                                page = 7;
+                            }
+                            ImGui::PopStyleVar();
+                            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "No game dump selected");
                         }
-                        ImGui::TextColored(ImVec4(0.68f, 0.69f, 0.72f, 1.0f), "Audio: %s",
-                                           st.audio_enabled ? "Enabled" : "Muted");
                         ImGui::EndTable();
                     }
                 }
@@ -4042,10 +4230,10 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
                 {
                     SectionHeading(font_sub, "System, Paths & Audio",
-                                   "Select your decrypted CUSA08201, CUSA08278, or CUSA08279 dump folder and save directory.");
+                                   "Select your decrypted CUSA08201, CUSA08278, or CUSA08279 dump folder, or install from a PS4 .pkg.");
 
                     ImGui::Text("Game Dump Folder");
-                    ImGui::SetNextItemWidth(-112.0f);
+                    ImGui::SetNextItemWidth(-238.0f);
                     if (ImGui::InputText("##GDir", st.game_dir, sizeof(st.game_dir))) {
                         sfo = InspectGameDir(st.game_dir);
                         ReloadArtwork(st.game_dir);
@@ -4071,6 +4259,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                             SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window, st.game_dir, false);
                         }
                     }
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.79f, 0.21f, 0.20f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.89f, 0.26f, 0.25f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.16f, 0.16f, 1.0f));
+                    if (ImGui::Button("Install PKG...##Sys", ImVec2(120.0f, 0.0f))) {
+                        OpenPkgPicker();
+                    }
+                    ImGui::PopStyleColor(3);
 
                     ImGui::Spacing();
                     ImGui::Text("Saves & Shader Cache Folder");
@@ -4316,6 +4512,344 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
 
+        // ---- PS4 PKG INSTALLER MODAL ----
+        if (pkg_ui.open_popup_req) {
+            ImGui::OpenPopup("Install PS4 Package (.pkg)##PkgModal");
+            pkg_ui.open_popup_req = false;
+        }
+        ImGui::SetNextWindowSize(ImVec2(600.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(ImVec2(float(ww) * 0.5f, float(wh) * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 22.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.068f, 0.073f, 0.088f, 0.98f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.86f, 0.84f, 0.78f, 0.22f));
+        const bool pkg_modal_open = ImGui::BeginPopupModal(
+            "Install PS4 Package (.pkg)##PkgModal", nullptr,
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
+        if (pkg_modal_open) {
+            // Subtle top hanko-vermilion accent bar matching launcher chrome
+            {
+                ImVec2 wp = ImGui::GetWindowPos();
+                ImVec2 ws = ImGui::GetWindowSize();
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    ImVec2(wp.x + 1.0f, wp.y + 1.0f), ImVec2(wp.x + ws.x - 1.0f, wp.y + 4.0f),
+                    IM_COL32(204, 56, 54, 240), 10.0f, ImDrawFlags_RoundCornersTop);
+            }
+
+            bool is_running = false;
+            bool is_finished = false;
+            bool is_succeeded = false;
+            std::string run_err;
+            {
+                std::scoped_lock lock(pkg_ui.res_mu);
+                is_running = pkg_ui.running;
+                is_finished = pkg_ui.finished;
+                is_succeeded = pkg_ui.succeeded;
+                run_err = pkg_ui.error_msg;
+            }
+
+            // Header row: Title + right-aligned package category pill
+            {
+                const float header_y = ImGui::GetCursorScreenPos().y;
+                if (font_sub) ImGui::PushFont(font_sub);
+                ImGui::TextColored(ImVec4(0.96f, 0.95f, 0.93f, 1.0f), "Install PS4 Package");
+                if (font_sub) ImGui::PopFont();
+                const float title_h = ImGui::GetItemRectSize().y;
+
+                if (pkg_ui.info.valid) {
+                    const bool is_patch = (pkg_ui.info.category == "gp");
+                    const bool is_dlc = (pkg_ui.info.category == "ac");
+                    const char* badge = is_patch ? "UPDATE PATCH" : (is_dlc ? "DLC / ADD-ON" : "BASE GAME");
+                    const ImU32 badge_bg = is_patch ? IM_COL32(46, 132, 78, 75)
+                                         : is_dlc   ? IM_COL32(72, 118, 184, 75)
+                                                    : IM_COL32(204, 56, 54, 72);
+                    const ImU32 badge_bd = is_patch ? IM_COL32(95, 214, 138, 150)
+                                         : is_dlc   ? IM_COL32(130, 178, 242, 150)
+                                                    : IM_COL32(236, 98, 92, 160);
+                    const ImU32 badge_fg = is_patch ? IM_COL32(148, 235, 174, 255)
+                                         : is_dlc   ? IM_COL32(174, 214, 250, 255)
+                                                    : IM_COL32(250, 164, 158, 255);
+                    ImVec2 bts = ImGui::CalcTextSize(badge);
+                    const float pw = bts.x + 20.0f;
+                    const float ph = bts.y + 8.0f;
+                    const float right_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                    ImVec2 bp0(right_x - pw, header_y + std::max(0.0f, (title_h - ph) * 0.5f));
+                    ImVec2 bp1(bp0.x + pw, bp0.y + ph);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    dl->AddRectFilled(bp0, bp1, badge_bg, 12.0f);
+                    dl->AddRect(bp0, bp1, badge_bd, 12.0f);
+                    dl->AddText(ImVec2(bp0.x + 10.0f, bp0.y + 4.0f), badge_fg, badge);
+                }
+
+                const std::string fname = pkg_ui.pkg_path.filename().string();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.64f, 0.70f, 1.0f));
+                ImGui::TextWrapped("%s  ·  %s", fname.c_str(), FormatSize(pkg_ui.info.pkg_size).c_str());
+                ImGui::PopStyleColor();
+            }
+
+            ImGui::Spacing();
+
+            if (!pkg_ui.info.valid) {
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.22f, 0.08f, 0.09f, 0.72f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+                ImGui::BeginChild("##PkgErrBox", ImVec2(-1.0f, 0.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                                      ImGuiChildFlags_AlwaysUseWindowPadding,
+                                  ImGuiWindowFlags_NoScrollbar);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.56f, 0.54f, 1.0f));
+                ImGui::TextWrapped("Invalid PS4 package: %s",
+                                   pkg_ui.inspect_err.empty() ? "Unrecognized file format." : pkg_ui.inspect_err.c_str());
+                ImGui::PopStyleColor();
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else {
+                const char* region_lbl = (pkg_ui.info.title_id == "CUSA08201")   ? "Japan · AV Edition"
+                                         : (pkg_ui.info.title_id == "CUSA08278") ? "Asia · English"
+                                         : (pkg_ui.info.title_id == "CUSA08279") ? "Asia · Chinese / Korean"
+                                                                                 : "PS4 Title";
+                const bool known_gintama = (pkg_ui.info.title_id == "CUSA08201" ||
+                                            pkg_ui.info.title_id == "CUSA08278" ||
+                                            pkg_ui.info.title_id == "CUSA08279");
+
+                // Sleek left-accent game info card matching About / GPU cards
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.095f, 0.102f, 0.126f, 0.96f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 14.0f));
+                ImGui::BeginChild("##PkgInfoBox", ImVec2(-1.0f, 0.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                                      ImGuiChildFlags_AlwaysUseWindowPadding,
+                                  ImGuiWindowFlags_NoScrollbar);
+                {
+                    ImVec2 bp0 = ImGui::GetWindowPos();
+                    ImVec2 bsz = ImGui::GetWindowSize();
+                    ImU32 accent = (pkg_ui.info.category == "gp") ? IM_COL32(78, 194, 120, 255)
+                                                                  : IM_COL32(204, 56, 54, 255);
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(bp0.x, bp0.y + 6.0f), ImVec2(bp0.x + 4.0f, bp0.y + bsz.y - 6.0f), accent, 2.0f);
+
+                    const std::string display_title = pkg_ui.info.title.empty() ? "Gintama Rumble" : pkg_ui.info.title;
+                    ImGui::TextColored(ImVec4(0.97f, 0.96f, 0.94f, 1.0f), "%s", display_title.c_str());
+
+                    const std::string ver_str = pkg_ui.info.app_ver.empty() ? "01.00" : pkg_ui.info.app_ver;
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.78f, 0.84f, 0.96f));
+                    ImGui::Text("%s  ·  v%s  ·  %s",
+                                pkg_ui.info.title_id.empty() ? "-" : pkg_ui.info.title_id.c_str(),
+                                ver_str.c_str(), region_lbl);
+                    ImGui::PopStyleColor();
+
+                    if (!pkg_ui.info.content_id.empty()) {
+                        ImGui::TextDisabled("Content ID: %s", pkg_ui.info.content_id.c_str());
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+
+                ImGui::Spacing();
+                if (!pkg_ui.info.is_fpkg) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.46f, 0.46f, 1.0f));
+                    ImGui::TextWrapped("This PKG is not a standard zero-passcode fPKG (encrypted retail PKG or custom "
+                                       "passcode). Only decrypted dumps or zero-passcode fPKGs are supported.");
+                    ImGui::PopStyleColor();
+                } else {
+                    if (!known_gintama && !pkg_ui.info.title_id.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.78f, 0.36f, 1.0f));
+                        ImGui::TextWrapped("Warning: %s is not a recognized Gintama Rumble Title ID "
+                                           "(CUSA08201 / CUSA08278 / CUSA08279).",
+                                           pkg_ui.info.title_id.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
+                    }
+
+                    ImGui::TextDisabled("INSTALL DESTINATION");
+                    ImGui::BeginDisabled(is_running);
+                    ImGui::SetNextItemWidth(-114.0f);
+                    ImGui::InputText("##PkgDest", pkg_ui.dest_dir, sizeof(pkg_ui.dest_dir));
+                    ImGui::SameLine(0.0f, 8.0f);
+                    if (ImGui::Button("Browse...##PkgDestBtn", ImVec2(106.0f, 0.0f))) {
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 7;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
+                            SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window,
+                                                     pkg_ui.dest_dir[0] ? pkg_ui.dest_dir : nullptr, false);
+                        }
+                    }
+                    ImGui::EndDisabled();
+
+                    if (pkg_ui.info.category == "gp" && !is_running && !is_finished) {
+                        if (pkg_ui.cached_dest_checked != pkg_ui.dest_dir) {
+                            pkg_ui.cached_dest_checked = pkg_ui.dest_dir;
+                            pkg_ui.cached_dst_sfo = InspectGameDir(pkg_ui.dest_dir);
+                        }
+                        if (pkg_ui.cached_dst_sfo.eboot_found &&
+                            pkg_ui.cached_dst_sfo.title_id == pkg_ui.info.title_id) {
+                            ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.0f),
+                                               "Matches existing %s folder - update files will be merged into it.",
+                                               pkg_ui.info.title_id.c_str());
+                        } else {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.78f, 0.36f, 1.0f));
+                            ImGui::TextWrapped("Update Patch: select your existing %s base game folder so the "
+                                               "patch merges cleanly.",
+                                               pkg_ui.info.title_id.c_str());
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                }
+            }
+
+            if (is_running && pkg_ui.progress) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                const uint64_t done = pkg_ui.progress->done_bytes.load();
+                const uint64_t total = pkg_ui.progress->total_bytes.load();
+                const uint32_t fdone = pkg_ui.progress->files_done.load();
+                const uint32_t ftotal = pkg_ui.progress->files_total.load();
+                float frac = (total > 0) ? float(double(done) / double(total)) : 0.0f;
+                if (frac > 1.0f) frac = 1.0f;
+
+                char overlay[128];
+                if (total > 0) {
+                    std::snprintf(overlay, sizeof(overlay), "%.1f%%   ·   %s / %s", frac * 100.0f,
+                                  FormatSize(done).c_str(), FormatSize(total).c_str());
+                } else {
+                    std::snprintf(overlay, sizeof(overlay), "Scanning package filesystem...");
+                }
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.80f, 0.23f, 0.22f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.11f, 0.12f, 0.15f, 1.0f));
+                ImGui::ProgressBar(frac, ImVec2(-1.0f, 24.0f), overlay);
+                ImGui::PopStyleColor(2);
+
+                std::string cur = pkg_ui.progress->CurrentFile();
+                if (ftotal > 0) {
+                    ImGui::TextDisabled("Files %u / %u   ·   %s", fdone, ftotal, cur.c_str());
+                } else if (!cur.empty()) {
+                    ImGui::TextDisabled("%s", cur.c_str());
+                }
+            } else if (is_finished) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                if (is_succeeded) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.88f, 0.62f, 1.0f));
+                    if (pkg_ui.config_saved) {
+                        ImGui::TextWrapped("Installation complete! Game Dump Folder has been updated and saved to gintama.ini.");
+                    } else {
+                        ImGui::TextWrapped("Installation complete! Game Dump Folder has been updated.");
+                    }
+                    ImGui::PopStyleColor();
+                    if (!pkg_ui.config_saved && pkg_ui.post_processed) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.78f, 0.36f, 1.0f));
+                        ImGui::TextWrapped("Warning: could not save gintama.ini. Check write permissions or click Save.");
+                        ImGui::PopStyleColor();
+                    }
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.46f, 0.46f, 1.0f));
+                    ImGui::TextWrapped("Installation stopped: %s",
+                                       run_err.empty() ? "Unknown error." : run_err.c_str());
+                    ImGui::PopStyleColor();
+                }
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // Right-aligned footer buttons
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            if (is_running) {
+                const float btn_w = 126.0f;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail_w - btn_w));
+                const bool cancelling = pkg_ui.progress && pkg_ui.progress->cancel_requested.load();
+                ImGui::BeginDisabled(cancelling);
+                if (ImGui::Button(cancelling ? "Cancelling..." : "Cancel", ImVec2(btn_w, 34.0f))) {
+                    if (pkg_ui.progress) pkg_ui.progress->cancel_requested.store(true);
+                }
+                ImGui::EndDisabled();
+            } else if (is_finished && is_succeeded) {
+                const float another_w = 216.0f;
+                const float done_w = 112.0f;
+                const float gap = 10.0f;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail_w - another_w - gap - done_w));
+                if (ImGui::Button("Install Patch / Another PKG...", ImVec2(another_w, 34.0f))) {
+                    ImGui::CloseCurrentPopup();
+                    OpenPkgPicker();
+                }
+                ImGui::SameLine(0.0f, gap);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.56f, 0.32f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.66f, 0.39f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.46f, 0.26f, 1.0f));
+                if (ImGui::Button("Done", ImVec2(done_w, 34.0f))) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::PopStyleColor(3);
+            } else {
+                const float close_w = 104.0f;
+                const float install_w = 148.0f;
+                const float gap = 10.0f;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, avail_w - close_w - gap - install_w));
+                if (ImGui::Button("Close", ImVec2(close_w, 34.0f))) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine(0.0f, gap);
+                const bool can_install = pkg_ui.info.valid && pkg_ui.info.is_fpkg && pkg_ui.dest_dir[0] != '\0';
+                ImGui::BeginDisabled(!can_install);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.79f, 0.21f, 0.20f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.89f, 0.26f, 0.25f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.16f, 0.16f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.62f, 0.58f, 0.35f));
+                const char* install_lbl = (pkg_ui.info.category == "gp") ? "Install Patch" : "Install Game";
+                if (ImGui::Button(install_lbl, ImVec2(install_w, 34.0f))) {
+                    if (pkg_ui.worker.joinable()) pkg_ui.worker.join();
+                    auto prog = std::make_shared<Ps4PkgProgress>();
+                    fs::path src_pkg = pkg_ui.pkg_path;
+                    fs::path dst_dir = fs::path(pkg_ui.dest_dir);
+                    {
+                        std::scoped_lock lock(pkg_ui.res_mu);
+                        pkg_ui.progress = prog;
+                        pkg_ui.running = true;
+                        pkg_ui.finished = false;
+                        pkg_ui.succeeded = false;
+                        pkg_ui.post_processed = false;
+                        pkg_ui.config_saved = false;
+                        pkg_ui.completed_dest = dst_dir.string();
+                        pkg_ui.error_msg.clear();
+                    }
+                    pkg_ui.worker = std::thread([&pkg_ui, src_pkg, dst_dir, prog]() {
+                        std::string err;
+                        bool ok = false;
+                        try {
+                            ok = InstallPs4Pkg(src_pkg, dst_dir, *prog, err);
+                        } catch (const std::exception& ex) {
+                            ok = false;
+                            err = std::string("Installer error: ") + ex.what();
+                        } catch (...) {
+                            ok = false;
+                            err = "Unexpected installer error.";
+                        }
+                        std::scoped_lock lock(pkg_ui.res_mu);
+                        pkg_ui.succeeded = ok;
+                        pkg_ui.error_msg = err;
+                        pkg_ui.finished = true;
+                        pkg_ui.running = false;
+                    });
+                }
+                ImGui::PopStyleColor(4);
+                ImGui::EndDisabled();
+            }
+            ImGui::EndPopup();
+        }
+
         ImGui::End();
 
         ImGui::Render();
@@ -4325,6 +4859,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         SDL_RenderPresent(renderer);
     }
 
+    pkg_ui.StopAndJoin();
     trophies.ClearTextures();
     tex_hero.Destroy();
     tex_alt.Destroy();
