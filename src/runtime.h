@@ -100,6 +100,8 @@ int32_t runtime_thread_spawn(void **thread, void *(ABI *entry)(void *), void *ar
 int32_t runtime_thread_join_spawned(void *thread, void **result);
 void runtime_file_report(void);
 void runtime_file_configure(const char *app0, const char *user);
+typedef int (*RuntimeFileModResolver)(const char *rel_path, char *out, size_t out_size);
+void runtime_file_set_mod_resolver(RuntimeFileModResolver resolver);
 int runtime_file_mount(const char *guest, const char *host);
 void runtime_file_unmount(const char *guest);
 int runtime_file_translate(const char *guest, char *out, size_t size);

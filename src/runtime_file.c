@@ -47,6 +47,10 @@ static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static RuntimeFileModResolver mod_resolver=NULL;
+void runtime_file_set_mod_resolver(RuntimeFileModResolver resolver) {
+    __atomic_store_n(&mod_resolver,resolver,__ATOMIC_RELEASE);
+}
 
 static int save_path(const char *p) { return p && !strncmp(p,"/savedata",9); }
 static int temp_name(const char *name) {
@@ -140,6 +144,23 @@ static int translate(const char *guest,char *out,size_t size) {
     else snprintf(buffer,sizeof(buffer),"%s",guest);
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
+    /* Virtual loose-file mod overlay: check active per-Title-ID mods for /app0/ & /hostapp/. */
+    RuntimeFileModResolver resolver=__atomic_load_n(&mod_resolver,__ATOMIC_ACQUIRE);
+    if (resolver) {
+        const char *rel=NULL;
+        if (!strncmp(buffer,"/app0/",6)) rel=buffer+6;
+        else if (!strncmp(buffer,"/hostapp/",9)) rel=buffer+9;
+        if (rel && *rel) {
+            int mr=resolver(rel,out,size);
+            if (mr<0) return ENAMETOOLONG;
+            if (mr>0) {
+                static int trace=-1;
+                if (trace<0) { const char *t=bb_env("BB_FILE_TRACE"); trace=t && t[0]=='1'; }
+                if (trace) printf("File trace: %s -> %s (mod)\n",guest,out);
+                return 0;
+            }
+        }
+    }
     pthread_mutex_lock(&lock);
     size_t best=0; const Mount *m=NULL;
     for (size_t i=0;i<mount_count;++i) {

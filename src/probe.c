@@ -11,6 +11,7 @@
 #include <cpuid.h>
 #include "runtime.h"
 #include "runtime_cheats.h"
+#include "runtime_mods.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
 #include "../gpu/shim/gintama_launcher.h"
@@ -654,8 +655,10 @@ int main(int argc, char **argv) {
     }
     if (app0) {
         runtime_file_configure(app0, user_dir ? user_dir : "user");
-        char sfo[4096], id[16]="";
+        char sfo[4096], id[16]="", mod_tid[16]="";
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
+        if (sfo_value(sfo,"TITLE_ID",mod_tid,sizeof(mod_tid),NULL))
+            runtime_mods_init(user_dir ? user_dir : "user", mod_tid);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
         char serial[16]="", title[128]="", version[16]="";

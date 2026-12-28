@@ -1298,7 +1298,7 @@ void DrawBackdrop(ImDrawList* dl, int ww, int wh, const GfxTex& bg, bool dim_for
 
 bool DrawSidebarNavItem(const char* label, bool active) {
     const float w = ImGui::GetContentRegionAvail().x;
-    const float h = 30.0f;
+    const float h = 28.0f;
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImVec2 p1(p0.x + w, p0.y + h);
 
@@ -2075,6 +2075,381 @@ struct CheatUiManager {
     }
 };
 
+struct ModUiRow {
+    std::string folder_name;
+    std::string display_name;
+    std::string author;
+    std::string version;
+    std::string description;
+    std::string categories;
+    bool enabled = true;
+    size_t file_count = 0;
+    size_t shadowed_count = 0;
+};
+
+struct ModUiManager {
+    int selected_tid_idx = 1;
+    fs::path mods_dir;
+    fs::path state_file;
+    std::vector<ModUiRow> rows;
+    size_t total_unique_files = 0;
+    size_t total_conflicts = 0;
+
+    std::string SelectedTid() const {
+        return CheatUiManager::kSupportedTids[std::clamp(selected_tid_idx, 0, 2)];
+    }
+
+    void SelectByTitleId(const std::string& tid) {
+        for (int i = 0; i < 3; ++i) {
+            if (tid == CheatUiManager::kSupportedTids[i]) {
+                selected_tid_idx = i;
+                return;
+            }
+        }
+    }
+
+    static std::string ToLower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return s;
+    }
+
+    static bool IsAssetFolder(const std::string& name) {
+        static constexpr const char* kFolders[] = {
+            "binary", "effect", "fnames", "leveldata", "model", "motion", "movie",
+            "placement", "posteffectvolume", "saveicon", "sound", "system", "text",
+            "ui", "ui_eng", "ui_han", "ui_cht", "ui_kor", "dvdroot_ps4",
+        };
+        const std::string lo = ToLower(name);
+        for (const char* f : kFolders) if (lo == f) return true;
+        return false;
+    }
+
+    static bool IsMetaFile(const std::string& name) {
+        const std::string lo = ToLower(name);
+        if (lo == "mod.ini" || lo.rfind("readme", 0) == 0) return true;
+        auto dot = lo.rfind('.');
+        if (dot != std::string::npos) {
+            std::string ext = lo.substr(dot);
+            if (ext == ".txt" || ext == ".md" || ext == ".jpg" || ext == ".jpeg" || ext == ".png") return true;
+        }
+        return false;
+    }
+
+    static bool IsBlockedRel(const std::string& rel_lower) {
+        if (rel_lower.empty()) return true;
+        if (rel_lower == "eboot.bin" || rel_lower == "mod.ini") return true;
+        if (rel_lower == "sce_module" || rel_lower.rfind("sce_module/", 0) == 0) return true;
+        if (rel_lower == "sce_sys" || rel_lower.rfind("sce_sys/", 0) == 0) return true;
+        if (rel_lower.find('/') == std::string::npos && IsMetaFile(rel_lower)) return true;
+        return false;
+    }
+
+    static bool HasAssetSubdir(const fs::path& dir) {
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            std::error_code eec;
+            if (e.is_symlink(eec) || eec || !e.is_directory(eec) || eec) continue;
+            if (IsAssetFolder(e.path().filename().string())) return true;
+        }
+        return false;
+    }
+
+    static fs::path FindContentRoot(const fs::path& mod_dir, const std::string& tid, int depth = 0) {
+        if (depth > 2 || HasAssetSubdir(mod_dir)) return mod_dir;
+        std::error_code ec;
+        for (const std::string& wrap : {std::string("app0"), tid}) {
+            const std::string wlo = ToLower(wrap);
+            for (const auto& e : fs::directory_iterator(mod_dir, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                std::error_code eec;
+                if (e.is_symlink(eec) || eec || !e.is_directory(eec) || eec) continue;
+                if (ToLower(e.path().filename().string()) == wlo) {
+                    return FindContentRoot(e.path(), tid, depth + 1);
+                }
+            }
+        }
+        fs::path only_sub;
+        int sub_cnt = 0;
+        int non_meta = 0;
+        for (const auto& e : fs::directory_iterator(mod_dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            const std::string nm = e.path().filename().string();
+            if (nm.empty() || nm[0] == '.') continue;
+            std::error_code eec;
+            if (e.is_symlink(eec) || eec) continue;
+            if (e.is_directory(eec) && !eec) {
+                ++sub_cnt;
+                if (sub_cnt == 1) only_sub = e.path();
+            } else if (e.is_regular_file(eec) && !eec) {
+                if (!IsMetaFile(nm)) ++non_meta;
+            }
+        }
+        if (sub_cnt == 1 && non_meta == 0 && !only_sub.empty()) {
+            fs::path cand = FindContentRoot(only_sub, tid, depth + 1);
+            if (HasAssetSubdir(cand)) return cand;
+        }
+        return mod_dir;
+    }
+
+    static std::string TrimStr(const std::string& s) {
+        size_t a = 0;
+        while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        size_t b = s.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    }
+
+    static void LoadModMeta(const fs::path& mod_dir, ModUiRow& row) {
+        std::ifstream f(mod_dir / "mod.ini");
+        if (!f) return;
+        std::string line;
+        while (std::getline(f, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = ToLower(TrimStr(line.substr(0, eq)));
+            std::string v = TrimStr(line.substr(eq + 1));
+            if (v.empty()) continue;
+            if (k == "name") row.display_name = v;
+            else if (k == "author") row.author = v;
+            else if (k == "version") row.version = v;
+            else if (k == "description") row.description = v;
+        }
+    }
+
+    static bool IsSafeFolderName(const std::string& name) {
+        if (name.empty() || name[0] == '.' || name[0] == '#' || name[0] == ';') return false;
+        if (name.size() >= 260) return false;
+        for (char c : name) {
+            if (c == '/' || c == '\\' || c == '\r' || c == '\n') return false;
+        }
+        return true;
+    }
+
+    void Refresh(const std::string& user_dir) {
+        rows.clear();
+        total_unique_files = 0;
+        total_conflicts = 0;
+        const std::string tid = SelectedTid();
+        fs::path uroot = user_dir.empty() ? (ExeDir() / "user") : fs::path(user_dir);
+        mods_dir = uroot / "mods" / tid;
+        state_file = mods_dir / "mods.ini";
+
+        std::vector<std::string> disk_folders;
+        std::error_code ec;
+        if (fs::is_directory(mods_dir, ec) && !ec) {
+            for (const auto& e : fs::directory_iterator(mods_dir, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                std::error_code eec;
+                if (e.is_symlink(eec) || eec || !e.is_directory(eec) || eec) continue;
+                std::string nm = e.path().filename().string();
+                if (!IsSafeFolderName(nm)) continue;
+                disk_folders.push_back(std::move(nm));
+            }
+        }
+        std::sort(disk_folders.begin(), disk_folders.end(), [](const std::string& a, const std::string& b) {
+            std::string la = ToLower(a), lb = ToLower(b);
+            return (la != lb) ? (la < lb) : (a < b);
+        });
+
+        std::vector<std::pair<std::string, bool>> ordered;
+        std::unordered_map<std::string, bool> seen_disk;
+        for (const auto& nm : disk_folders) seen_disk[nm] = false;
+
+        if (std::ifstream f(state_file); f) {
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+                auto eq = line.rfind('=');
+                if (eq == std::string::npos || eq == 0) continue;
+                std::string nm = line.substr(0, eq);
+                bool en = std::atoi(line.substr(eq + 1).c_str()) != 0;
+                auto it = seen_disk.find(nm);
+                if (it != seen_disk.end() && !it->second) {
+                    it->second = true;
+                    ordered.emplace_back(nm, en);
+                }
+            }
+        }
+        for (const auto& nm : disk_folders) {
+            if (!seen_disk[nm]) ordered.emplace_back(nm, true);
+        }
+
+        std::unordered_map<std::string, int> owner_by_rel;
+        for (const auto& [nm, en] : ordered) {
+            ModUiRow r;
+            r.folder_name = nm;
+            r.display_name = nm;
+            r.enabled = en;
+            fs::path mpath = mods_dir / nm;
+            LoadModMeta(mpath, r);
+
+            fs::path root = FindContentRoot(mpath, tid);
+            std::vector<std::string> top_cats;
+            std::error_code wec;
+            for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, wec), end;
+                 it != end && !wec; it.increment(wec)) {
+                std::error_code eec;
+                if (it->is_symlink(eec) || eec) {
+                    if (it->is_directory(eec)) it.disable_recursion_pending();
+                    continue;
+                }
+                fs::path relp = fs::relative(it->path(), root, eec);
+                if (eec) continue;
+                std::string rel = relp.generic_string();
+                std::string rel_lo = ToLower(rel);
+                if (it->is_directory(eec) && !eec) {
+                    if (rel_lo == "sce_module" || rel_lo == "sce_sys") it.disable_recursion_pending();
+                    continue;
+                }
+                if (!it->is_regular_file(eec) || eec) continue;
+                if (IsBlockedRel(rel_lo)) continue;
+
+                ++r.file_count;
+                auto slash = rel.find('/');
+                std::string top = (slash == std::string::npos) ? "(root)" : rel.substr(0, slash);
+                if (std::find(top_cats.begin(), top_cats.end(), top) == top_cats.end() && top_cats.size() < 6) {
+                    top_cats.push_back(top);
+                }
+                if (r.enabled) {
+                    if (owner_by_rel.contains(rel_lo)) {
+                        ++r.shadowed_count;
+                        ++total_conflicts;
+                    } else {
+                        owner_by_rel[rel_lo] = int(rows.size());
+                    }
+                }
+            }
+            for (size_t i = 0; i < top_cats.size(); ++i) {
+                if (i > 0) r.categories += ", ";
+                r.categories += top_cats[i];
+            }
+            if (r.description.empty()) {
+                r.description = r.categories.empty()
+                                    ? "No override asset files detected in this folder."
+                                    : ("Overrides: " + r.categories);
+            }
+            rows.push_back(std::move(r));
+        }
+        total_unique_files = owner_by_rel.size();
+    }
+
+    bool Save() const {
+        std::error_code ec;
+        fs::create_directories(mods_dir, ec);
+        if (ec) return false;
+        fs::path tmp_file = mods_dir / ".mods.ini.tmp";
+        {
+            std::ofstream f(tmp_file, std::ios::trunc);
+            if (!f) return false;
+            f << "# gintamarecomp mods load order for " << SelectedTid() << " (top = highest priority)\n";
+            for (const auto& r : rows) {
+                f << r.folder_name << "=" << (r.enabled ? 1 : 0) << "\n";
+            }
+            f.flush();
+            if (!f.good()) {
+                f.close();
+                fs::remove(tmp_file, ec);
+                return false;
+            }
+            f.close();
+            if (f.fail()) {
+                fs::remove(tmp_file, ec);
+                return false;
+            }
+        }
+#ifdef _WIN32
+        if (!MoveFileExW(tmp_file.c_str(), state_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            fs::remove(tmp_file, ec);
+            return false;
+        }
+#else
+        fs::rename(tmp_file, state_file, ec);
+        if (ec) {
+            std::error_code rec;
+            fs::remove(tmp_file, rec);
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    bool ImportModFolder(const fs::path& src, std::string& msg) {
+        std::error_code ec;
+        if (!fs::is_directory(src, ec) || ec) {
+            msg = "Selected mod folder does not exist.";
+            return false;
+        }
+        std::string folder_name = src.filename().string();
+        if (!IsSafeFolderName(folder_name)) {
+            msg = "Invalid mod folder name (cannot be hidden, start with '#' or ';', or contain newlines).";
+            return false;
+        }
+        fs::create_directories(mods_dir, ec);
+        if (ec) {
+            msg = "Failed to create mods folder: " + ec.message();
+            return false;
+        }
+        fs::path dst = mods_dir / folder_name;
+        fs::path canon_src = fs::weakly_canonical(src, ec);
+        fs::path canon_dst = fs::weakly_canonical(dst, ec);
+        if (!ec) {
+            std::string s_str = canon_src.generic_string();
+            std::string d_str = canon_dst.generic_string();
+            if (d_str == s_str || (d_str.size() > s_str.size() && d_str.rfind(s_str + "/", 0) == 0)) {
+                msg = "Selected folder is already inside (or contains) the target mods folder.";
+                return false;
+            }
+        }
+
+        // Stage into a hidden temporary directory first so a failed copy never leaves a partial mod.
+        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        fs::path stage = mods_dir / (".import_tmp_" + stamp);
+        fs::path backup = mods_dir / (".import_bak_" + stamp);
+        fs::remove_all(stage, ec);
+        ec.clear();
+        fs::copy(src, stage,
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing | fs::copy_options::skip_symlinks,
+                 ec);
+        if (ec) {
+            std::error_code cec;
+            fs::remove_all(stage, cec);
+            msg = "Failed to import mod folder: " + ec.message();
+            return false;
+        }
+
+        bool had_existing = fs::exists(dst, ec) && !ec;
+        if (had_existing) {
+            fs::remove_all(backup, ec);
+            ec.clear();
+            fs::rename(dst, backup, ec);
+            if (ec) {
+                std::error_code cec;
+                fs::remove_all(stage, cec);
+                msg = "Failed to replace existing mod folder: " + ec.message();
+                return false;
+            }
+        }
+        fs::rename(stage, dst, ec);
+        if (ec) {
+            std::error_code rec;
+            fs::remove_all(stage, rec);
+            if (had_existing) fs::rename(backup, dst, rec);
+            msg = "Failed to commit imported mod folder: " + ec.message();
+            return false;
+        }
+        if (had_existing) {
+            std::error_code rec;
+            fs::remove_all(backup, rec);
+        }
+        msg = "Imported mod '" + folder_name + "' for " + SelectedTid() + ".";
+        return true;
+    }
+};
+
 const char* XboxTagFor(const char* ps_tag) {
     if (std::strcmp(ps_tag, "L1") == 0) return "LB";
     if (std::strcmp(ps_tag, "R1") == 0) return "RB";
@@ -2317,11 +2692,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     CheatUiManager cheats;
     cheats.SelectByTitleId(sfo.title_id);
     cheats.Refresh(st.user_dir);
+    ModUiManager mods;
+    mods.SelectByTitleId(sfo.title_id);
+    mods.Refresh(st.user_dir);
     ReloadArtwork(st.game_dir);
 
     FolderPickResult pick;
     UpdateChecker updater;
-    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=Cheats, 6=System, 7=About
+    int page = 0; // 0=Home, 1=Display, 2=Controls, 3=Saves, 4=Trophies, 5=Cheats, 6=Mods, 7=System, 8=About
     int rebind_index = -1;
     int trophy_filter = 0; // 0=All, 1=Unlocked, 2=Locked
     bool show_hidden_trophies = false;
@@ -2334,6 +2712,8 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
     bool trophy_status_err = false;
     std::string cheat_status;
     bool cheat_status_err = false;
+    std::string mod_status;
+    bool mod_status_err = false;
     std::string status_msg;
     bool status_is_error = false;
     bool launch_play = false;
@@ -2350,11 +2730,14 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     saves.Refresh(st.user_dir, sfo.title_id);
                     cheats.SelectByTitleId(sfo.title_id);
                     cheats.Refresh(st.user_dir);
+                    mods.SelectByTitleId(sfo.title_id);
+                    mods.Refresh(st.user_dir);
                     trophies.loaded = false;
                 } else if (pick.target == 1) {
                     std::snprintf(st.user_dir, sizeof(st.user_dir), "%s", pick.chosen.c_str());
                     saves.Refresh(st.user_dir, sfo.title_id);
                     cheats.Refresh(st.user_dir);
+                    mods.Refresh(st.user_dir);
                     trophies.loaded = false;
                 } else if (pick.target == 2) {
                     save_status_err = !saves.ImportFromFolder(fs::path(pick.chosen), save_status);
@@ -2376,6 +2759,10 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 } else if (pick.target == 4) {
                     cheat_status_err = !cheats.ImportCheatFile(fs::path(pick.chosen), cheat_status);
                     cheats.Refresh(st.user_dir);
+                } else if (pick.target == 5) {
+                    mod_status_err = !mods.ImportModFolder(fs::path(pick.chosen), mod_status);
+                    mods.Refresh(st.user_dir);
+                    if (!mod_status_err) mods.Save();
                 }
                 pick.ready = false;
             }
@@ -2389,6 +2776,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 } else if (pick.target == 4) {
                     cheat_status = pick.error;
                     cheat_status_err = true;
+                } else if (pick.target == 5) {
+                    mod_status = pick.error;
+                    mod_status_err = true;
                 } else {
                     status_msg = pick.error;
                     status_is_error = true;
@@ -2465,7 +2855,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
         {
             // Square 1:1 game emblem (preserves the original calligraphy aspect ratio cleanly)
             const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float art_sz = std::min(128.0f, avail_w);
+            const float art_sz = std::min(108.0f, avail_w);
             const float art_off_x = (avail_w - art_sz) * 0.5f;
             if (tex_icon.tex) {
                 ImVec2 cur = ImGui::GetCursorScreenPos();
@@ -2475,7 +2865,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     (ImTextureID)(uintptr_t)tex_icon.tex, p0, p1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                     IM_COL32(255, 255, 255, 255), 8.0f);
                 ImGui::GetWindowDrawList()->AddRect(p0, p1, IM_COL32(255, 255, 255, 42), 8.0f, 0, 1.0f);
-                ImGui::Dummy(ImVec2(avail_w, art_sz + 6.0f));
+                ImGui::Dummy(ImVec2(avail_w, art_sz + 4.0f));
             } else {
                 ImVec2 cur = ImGui::GetCursorScreenPos();
                 ImVec2 p0(cur.x, cur.y);
@@ -2510,9 +2900,9 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
             ImGui::Spacing();
 
             // Bespoke left-accent navigation list
-            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "Cheats", "System", "About"};
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 5.0f));
-            for (int i = 0; i < 8; ++i) {
+            const char* nav_labels[] = {"Home", "Display", "Controls", "Saves", "Trophies", "Cheats", "Mods", "System", "About"};
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 3.0f));
+            for (int i = 0; i < 9; ++i) {
                 if (DrawSidebarNavItem(nav_labels[i], page == i)) {
                     page = i;
                     rebind_index = -1;
@@ -2522,6 +2912,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                         trophies.EnsureIconsLoaded(renderer);
                     }
                     if (page == 5) cheats.Refresh(st.user_dir);
+                    if (page == 6) mods.Refresh(st.user_dir);
                 }
             }
             ImGui::PopStyleVar();
@@ -3427,6 +3818,223 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
             } else if (page == 6) {
+                // ---- MODS MANAGER (PER TITLE ID VIRTUAL OVERLAY) ----
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+                ImGui::BeginChild("##ModsCard", ImVec2(-1.0f, -1.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                {
+                    SectionHeading(font_sub, "Mods",
+                                   "Per-Title-ID virtual loose-file overlay (sound, Text, Model, Ui, Movie, Binary) — original dump is never modified.");
+
+                    // Per-Title-ID selector bar
+                    for (int i = 0; i < 3; ++i) {
+                        if (i > 0) ImGui::SameLine(0.0f, 8.0f);
+                        const bool selected = (mods.selected_tid_idx == i);
+                        const bool is_active_dump = (sfo.eboot_found && sfo.title_id == CheatUiManager::kSupportedTids[i]);
+                        if (selected) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.22f, 0.22f, 0.88f));
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.26f, 0.26f, 1.0f));
+                        }
+                        std::string lbl = CheatUiManager::kTidLabels[i];
+                        if (is_active_dump) lbl += " *";
+                        lbl += "##mtid" + std::to_string(i);
+                        if (ImGui::Button(lbl.c_str(), ImVec2(0.0f, 30.0f))) {
+                            mods.selected_tid_idx = i;
+                            mods.Refresh(st.user_dir);
+                        }
+                        if (selected) ImGui::PopStyleColor(2);
+                    }
+                    ImGui::Spacing();
+
+                    const std::string cur_tid = mods.SelectedTid();
+                    const bool matches_dump = (sfo.eboot_found && sfo.title_id == cur_tid);
+                    int active_cnt = 0;
+                    for (const auto& r : mods.rows) if (r.enabled) ++active_cnt;
+                    ImGui::TextColored(matches_dump ? ImVec4(0.58f, 0.86f, 0.64f, 0.96f)
+                                                    : ImVec4(0.75f, 0.76f, 0.80f, 0.92f),
+                                       "%s  ·  %d / %zu Active  ·  %zu Overridden Files%s",
+                                       cur_tid.c_str(), active_cnt, mods.rows.size(), mods.total_unique_files,
+                                       matches_dump ? "  (Active Game Dump)" : "  (Saved per Title ID)");
+                    if (mods.total_conflicts > 0) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.36f, 0.95f),
+                                           "· %zu conflict(s) (higher row wins)", mods.total_conflicts);
+                    }
+                    ImGui::Spacing();
+
+                    if (ImGui::Button("Import Mod Folder...")) {
+                        bool start_pick = false;
+                        {
+                            std::scoped_lock lock(pick.mu);
+                            if (!pick.pending) {
+                                pick.pending = true;
+                                pick.target = 5;
+                                start_pick = true;
+                            }
+                        }
+                        if (start_pick) {
+                            std::error_code dec;
+                            const std::string init_dir =
+                                fs::is_directory(mods.mods_dir, dec) ? mods.mods_dir.string() : std::string();
+                            SDL_ShowOpenFolderDialog(OnFolderPicked, &pick, window,
+                                                     init_dir.empty() ? nullptr : init_dir.c_str(), false);
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Open Mods Folder")) {
+                        std::error_code ec;
+                        fs::create_directories(mods.mods_dir, ec);
+                        OpenFolderInExplorer(mods.mods_dir);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Refresh##Mods")) {
+                        mods.Refresh(st.user_dir);
+                        mod_status = "Mod list refreshed.";
+                        mod_status_err = false;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Enable All##Mods")) {
+                        std::vector<bool> prev(mods.rows.size());
+                        for (size_t i = 0; i < mods.rows.size(); ++i) {
+                            prev[i] = mods.rows[i].enabled;
+                            mods.rows[i].enabled = true;
+                        }
+                        if (!mods.Save()) {
+                            for (size_t i = 0; i < mods.rows.size(); ++i) mods.rows[i].enabled = prev[i];
+                            mod_status = "Failed to save mod state to " + mods.state_file.string();
+                            mod_status_err = true;
+                        } else {
+                            mods.Refresh(st.user_dir);
+                            if (mod_status_err) { mod_status.clear(); mod_status_err = false; }
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Disable All##Mods")) {
+                        std::vector<bool> prev(mods.rows.size());
+                        for (size_t i = 0; i < mods.rows.size(); ++i) {
+                            prev[i] = mods.rows[i].enabled;
+                            mods.rows[i].enabled = false;
+                        }
+                        if (!mods.Save()) {
+                            for (size_t i = 0; i < mods.rows.size(); ++i) mods.rows[i].enabled = prev[i];
+                            mod_status = "Failed to save mod state to " + mods.state_file.string();
+                            mod_status_err = true;
+                        } else {
+                            mods.Refresh(st.user_dir);
+                            if (mod_status_err) { mod_status.clear(); mod_status_err = false; }
+                        }
+                    }
+
+                    if (!mod_status.empty()) {
+                        ImGui::Spacing();
+                        ImGui::TextColored(mod_status_err ? ImVec4(0.95f, 0.45f, 0.45f, 1.0f)
+                                                          : ImVec4(0.58f, 0.86f, 0.64f, 1.0f),
+                                           "%s", mod_status.c_str());
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    ImGui::BeginChild("##ModScroll", ImVec2(0, 0), false);
+                    if (mods.rows.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.72f, 0.74f, 0.79f, 1.0f));
+                        ImGui::TextWrapped("No mods installed for %s yet.", cur_tid.c_str());
+                        ImGui::Spacing();
+                        ImGui::TextWrapped(
+                            "Click 'Import Mod Folder...' or place mod folders inside:\n%s\n\n"
+                            "Supported loose asset folders: sound/, Text/, Ui_eng/ (or Ui/), Model/, Motion/, "
+                            "effect/, Movie/, Binary/, system/, LevelData/, Placement/.\n"
+                            "Optional metadata file: mod.ini (name, author, version, description).",
+                            mods.mods_dir.string().c_str());
+                        ImGui::PopStyleColor();
+                    } else {
+                        int move_from = -1, move_to = -1;
+                        if (ImGui::BeginTable("##ModsList", 2, ImGuiTableFlags_SizingStretchProp)) {
+                            ImGui::TableSetupColumn("Info", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                            ImGui::TableSetupColumn("Order", ImGuiTableColumnFlags_WidthFixed, 98.0f);
+                            const float cb_h = ImGui::GetFrameHeight();
+                            for (size_t i = 0; i < mods.rows.size(); ++i) {
+                                auto& r = mods.rows[i];
+                                ImGui::TableNextRow();
+                                ImGui::PushID(int(i));
+
+                                ImGui::TableSetColumnIndex(0);
+                                bool on = r.enabled;
+                                if (ImGui::Checkbox(r.display_name.c_str(), &on)) {
+                                    const bool prev = r.enabled;
+                                    r.enabled = on;
+                                    if (!mods.Save()) {
+                                        r.enabled = prev;
+                                        mod_status = "Failed to save mod state to " + mods.state_file.string();
+                                        mod_status_err = true;
+                                    } else {
+                                        mods.Refresh(st.user_dir);
+                                        if (mod_status_err) { mod_status.clear(); mod_status_err = false; }
+                                        ImGui::PopID();
+                                        break;
+                                    }
+                                }
+                                if (!r.version.empty() || !r.author.empty()) {
+                                    ImGui::SameLine();
+                                    std::string meta;
+                                    if (!r.version.empty()) meta += "v" + r.version;
+                                    if (!r.author.empty()) {
+                                        if (!meta.empty()) meta += " · ";
+                                        meta += "by " + r.author;
+                                    }
+                                    ImGui::TextDisabled("(%s)", meta.c_str());
+                                }
+                                ImGui::SameLine();
+                                ImGui::TextColored(r.file_count > 0 ? ImVec4(0.58f, 0.86f, 0.64f, 0.90f)
+                                                                    : ImVec4(0.95f, 0.60f, 0.45f, 0.90f),
+                                                   "[%zu file%s]", r.file_count, r.file_count == 1 ? "" : "s");
+                                if (r.shadowed_count > 0) {
+                                    ImGui::SameLine();
+                                    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.36f, 0.95f),
+                                                       "[%zu overridden above]", r.shadowed_count);
+                                }
+                                ImGui::Indent(cb_h + ImGui::GetStyle().ItemInnerSpacing.x);
+                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.58f, 0.60f, 0.66f, 1.0f));
+                                ImGui::TextWrapped("%s", r.description.c_str());
+                                ImGui::PopStyleColor();
+                                ImGui::Unindent(cb_h + ImGui::GetStyle().ItemInnerSpacing.x);
+                                ImGui::Spacing();
+
+                                ImGui::TableSetColumnIndex(1);
+                                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 0.0f));
+                                ImGui::BeginDisabled(i == 0);
+                                if (ImGui::Button("Up##m", ImVec2(44.0f, cb_h))) { move_from = int(i); move_to = int(i) - 1; }
+                                ImGui::EndDisabled();
+                                ImGui::SameLine(0.0f, 6.0f);
+                                ImGui::BeginDisabled(i + 1 >= mods.rows.size());
+                                if (ImGui::Button("Dn##m", ImVec2(44.0f, cb_h))) { move_from = int(i); move_to = int(i) + 1; }
+                                ImGui::EndDisabled();
+                                ImGui::PopStyleVar();
+
+                                ImGui::PopID();
+                            }
+                            ImGui::EndTable();
+                        }
+                        if (move_from >= 0 && move_to >= 0 && move_to < int(mods.rows.size())) {
+                            std::swap(mods.rows[size_t(move_from)], mods.rows[size_t(move_to)]);
+                            if (!mods.Save()) {
+                                std::swap(mods.rows[size_t(move_from)], mods.rows[size_t(move_to)]);
+                                mod_status = "Failed to save mod priority order to " + mods.state_file.string();
+                                mod_status_err = true;
+                            } else {
+                                mods.Refresh(st.user_dir);
+                                if (mod_status_err) { mod_status.clear(); mod_status_err = false; }
+                            }
+                        }
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            } else if (page == 7) {
                 // ---- SYSTEM, PATHS & AUDIO ----
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.060f, 0.072f, 0.58f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
@@ -3441,8 +4049,12 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     if (ImGui::InputText("##GDir", st.game_dir, sizeof(st.game_dir))) {
                         sfo = InspectGameDir(st.game_dir);
                         ReloadArtwork(st.game_dir);
-                        if (sfo.eboot_found) cheats.SelectByTitleId(sfo.title_id);
+                        if (sfo.eboot_found) {
+                            cheats.SelectByTitleId(sfo.title_id);
+                            mods.SelectByTitleId(sfo.title_id);
+                        }
                         cheats.Refresh(st.user_dir);
+                        mods.Refresh(st.user_dir);
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##G", ImVec2(102.0f, 0.0f))) {
@@ -3465,6 +4077,7 @@ extern "C" int gintama_launcher_run(GintamaLaunchConfig* cfg) {
                     ImGui::SetNextItemWidth(-112.0f);
                     if (ImGui::InputText("##UDir", st.user_dir, sizeof(st.user_dir))) {
                         cheats.Refresh(st.user_dir);
+                        mods.Refresh(st.user_dir);
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Browse...##U", ImVec2(102.0f, 0.0f))) {

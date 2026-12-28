@@ -49,6 +49,12 @@ foreach ($doc in @("README.md", "CREDITS.md", "NOTICE", "LICENSE")) {
     if (Test-Path $src) { Copy-Item $src (Join-Path $StageDir $doc) }
 }
 
+# Bundle built-in per-Title-ID mods (e.g. Skip Intro Logos) into user/mods/
+$BuiltInMods = Join-Path $Root "packaging\mods"
+if (Test-Path $BuiltInMods) {
+    Copy-Item -Path $BuiltInMods -Destination (Join-Path $StageDir "user\mods") -Recurse -Force
+}
+
 # Bundle official Windows Embeddable Python so end users need zero Python install
 $BundledPython = $false
 if (-not $SkipPython) {
