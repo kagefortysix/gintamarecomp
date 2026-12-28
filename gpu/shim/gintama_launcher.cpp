@@ -2272,7 +2272,6 @@ struct ModUiManager {
 
     static void SeedBundledModsIfNeeded(const fs::path& mods_dir, const std::string& tid) {
         std::error_code ec;
-        if (fs::exists(mods_dir, ec) || ec) return;
         const fs::path exe = ExeDir();
         const fs::path cwd = fs::current_path(ec);
         const fs::path candidates[] = {
@@ -2292,93 +2291,176 @@ struct ModUiManager {
         }
         if (src_dir.empty()) return;
 
-        // Stage into a sibling temporary directory and rename atomically on full success,
-        // so failed copies never leave an incomplete mods_dir that blocks retries.
-        fs::path parent = mods_dir.parent_path();
-        if (parent.empty()) return;
-        fs::create_directories(parent, ec);
-        if (ec) {
-            std::fprintf(stderr, "Launcher: failed to create mods parent directory '%s': %s\n",
-                         parent.string().c_str(), ec.message().c_str());
-            return;
+        // Read previously seeded bundled mod names so each bundled mod (e.g. Skip Intro)
+        // is seeded once even into pre-existing user/mods/<TID>/ folders, while still
+        // respecting if the user explicitly deletes a bundled mod later.
+        const fs::path marker_path = mods_dir / ".bundled_seeded";
+        std::set<std::string> seeded;
+        if (std::ifstream mf(marker_path); mf) {
+            std::string line;
+            while (std::getline(mf, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (!line.empty()) seeded.insert(line);
+            }
         }
-        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        fs::path stage = parent / (".seed_tmp_" + tid + "_" + stamp);
-        std::error_code cleanup_ec;
-        fs::remove_all(stage, cleanup_ec);
-        fs::create_directories(stage, ec);
+
+        // Collect bundled mod subfolders that have not been seeded yet.
+        std::vector<std::string> to_seed;
+        bool marker_dirty = false;
+        fs::directory_iterator top_it(src_dir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) return;
+        for (fs::directory_iterator end; top_it != end; top_it.increment(ec)) {
+            if (ec) break;
+            std::error_code eec;
+            if (top_it->is_symlink(eec) || eec || !top_it->is_directory(eec) || eec) continue;
+            std::string nm = top_it->path().filename().string();
+            if (!IsSafeFolderName(nm)) continue;
+            if (seeded.count(nm)) continue;
+            if (fs::exists(mods_dir / nm, eec) && !eec) {
+                seeded.insert(nm);
+                marker_dirty = true;
+                continue;
+            }
+            to_seed.push_back(std::move(nm));
+        }
+
+        std::error_code ini_dst_ec, ini_src_ec;
+        const bool had_mods_ini = fs::exists(mods_dir / "mods.ini", ini_dst_ec) && !ini_dst_ec;
+        const bool need_mods_ini = !had_mods_ini && !ini_dst_ec &&
+                                   fs::is_regular_file(src_dir / "mods.ini", ini_src_ec) && !ini_src_ec;
+
+        if (to_seed.empty() && !marker_dirty && !need_mods_ini) return;
+
+        fs::create_directories(mods_dir, ec);
         if (ec) {
-            std::fprintf(stderr, "Launcher: failed to create mods staging directory '%s': %s\n",
-                         stage.string().c_str(), ec.message().c_str());
+            std::fprintf(stderr, "Launcher: failed to create mods directory '%s': %s\n",
+                         mods_dir.string().c_str(), ec.message().c_str());
             return;
         }
 
-        bool ok = true;
-        std::string err_msg;
-        fs::recursive_directory_iterator it(src_dir, fs::directory_options::skip_permission_denied, ec);
-        if (ec) {
-            ok = false;
-            err_msg = ec.message();
-        }
-        for (fs::recursive_directory_iterator end; ok && it != end; it.increment(ec)) {
+        for (const std::string& mod_name : to_seed) {
+            const fs::path mod_src = src_dir / mod_name;
+            const fs::path mod_dst = mods_dir / mod_name;
+            const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const fs::path stage = mods_dir / (".seed_tmp_" + tid + "_" + stamp);
+            std::error_code cleanup_ec;
+            fs::remove_all(stage, cleanup_ec);
+            fs::create_directories(stage, ec);
             if (ec) {
-                ok = false;
-                err_msg = ec.message();
-                break;
-            }
-            std::error_code eec;
-            if (it->is_symlink(eec) || eec) {
-                if (eec) {
-                    ok = false;
-                    err_msg = eec.message();
-                    break;
-                }
-                if (it->is_directory(eec)) it.disable_recursion_pending();
+                std::fprintf(stderr, "Launcher: failed to create mods staging directory '%s': %s\n",
+                             stage.string().c_str(), ec.message().c_str());
                 continue;
             }
-            fs::path rel = fs::relative(it->path(), src_dir, eec);
-            if (eec || rel.empty()) {
-                ok = false;
-                err_msg = eec ? eec.message() : "empty relative path";
-                break;
-            }
-            fs::path dst = stage / rel;
-            if (it->is_directory(eec) && !eec) {
-                fs::create_directories(dst, eec);
-                if (eec) {
-                    ok = false;
-                    err_msg = eec.message();
-                    break;
-                }
-            } else if (it->is_regular_file(eec) && !eec) {
-                fs::create_directories(dst.parent_path(), eec);
-                if (!eec) fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, eec);
-                if (eec) {
-                    ok = false;
-                    err_msg = eec.message();
-                    break;
-                }
-            } else if (eec) {
-                ok = false;
-                err_msg = eec.message();
-                break;
-            }
-        }
-        if (ok && ec) {
-            ok = false;
-            err_msg = ec.message();
-        }
-        if (ok) {
-            fs::rename(stage, mods_dir, ec);
+
+            bool ok = true;
+            std::string err_msg;
+            fs::recursive_directory_iterator it(mod_src, fs::directory_options::skip_permission_denied, ec);
             if (ec) {
                 ok = false;
                 err_msg = ec.message();
             }
+            for (fs::recursive_directory_iterator end; ok && it != end; it.increment(ec)) {
+                if (ec) {
+                    ok = false;
+                    err_msg = ec.message();
+                    break;
+                }
+                std::error_code eec;
+                if (it->is_symlink(eec) || eec) {
+                    if (eec) {
+                        ok = false;
+                        err_msg = eec.message();
+                        break;
+                    }
+                    if (it->is_directory(eec)) it.disable_recursion_pending();
+                    continue;
+                }
+                fs::path rel = fs::relative(it->path(), mod_src, eec);
+                if (eec || rel.empty()) {
+                    ok = false;
+                    err_msg = eec ? eec.message() : "empty relative path";
+                    break;
+                }
+                fs::path dst = stage / rel;
+                if (it->is_directory(eec) && !eec) {
+                    fs::create_directories(dst, eec);
+                    if (eec) {
+                        ok = false;
+                        err_msg = eec.message();
+                        break;
+                    }
+                } else if (it->is_regular_file(eec) && !eec) {
+                    fs::create_directories(dst.parent_path(), eec);
+                    if (!eec) fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, eec);
+                    if (eec) {
+                        ok = false;
+                        err_msg = eec.message();
+                        break;
+                    }
+                } else if (eec) {
+                    ok = false;
+                    err_msg = eec.message();
+                    break;
+                }
+            }
+            if (ok && ec) {
+                ok = false;
+                err_msg = ec.message();
+            }
+            if (ok) {
+                fs::rename(stage, mod_dst, ec);
+                if (ec) {
+                    ok = false;
+                    err_msg = ec.message();
+                }
+            }
+            if (ok) {
+                seeded.insert(mod_name);
+                marker_dirty = true;
+            } else {
+                fs::remove_all(stage, cleanup_ec);
+                std::fprintf(stderr, "Launcher: failed to seed bundled mod '%s' for %s: %s\n",
+                             mod_name.c_str(), tid.c_str(), err_msg.c_str());
+            }
         }
-        if (!ok) {
-            fs::remove_all(stage, cleanup_ec);
-            std::fprintf(stderr, "Launcher: failed to seed bundled mods for %s: %s\n",
-                         tid.c_str(), err_msg.c_str());
+
+        if (need_mods_ini) {
+            fs::copy_file(src_dir / "mods.ini", mods_dir / "mods.ini", fs::copy_options::skip_existing, ec);
+            if (ec) {
+                std::fprintf(stderr, "Launcher: failed to copy default mods.ini for %s: %s\n",
+                             tid.c_str(), ec.message().c_str());
+            }
+        }
+
+        if (marker_dirty) {
+            const auto mstamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const fs::path marker_tmp = mods_dir / (".bundled_seeded.tmp_" + mstamp);
+            bool wrote_ok = false;
+            {
+                std::ofstream mf(marker_tmp, std::ios::out | std::ios::trunc);
+                if (mf) {
+                    for (const auto& nm : seeded) mf << nm << "\n";
+                    mf.flush();
+                    wrote_ok = mf.good();
+                    mf.close();
+                    if (mf.fail()) wrote_ok = false;
+                }
+            }
+            if (wrote_ok) {
+                std::error_code rec;
+                fs::rename(marker_tmp, marker_path, rec);
+                if (rec) {
+                    std::error_code rm_ec;
+                    fs::remove(marker_tmp, rm_ec);
+                    std::fprintf(stderr, "Launcher: failed to replace seed marker '%s': %s\n",
+                                 marker_path.string().c_str(), rec.message().c_str());
+                }
+            } else {
+                std::error_code rm_ec;
+                fs::remove(marker_tmp, rm_ec);
+                std::fprintf(stderr, "Launcher: failed to write seed marker '%s'\n",
+                             marker_path.string().c_str());
+            }
         }
     }
 
