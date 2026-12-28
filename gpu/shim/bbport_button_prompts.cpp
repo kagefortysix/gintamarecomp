@@ -26,8 +26,12 @@
 #include "imstb_truetype.h"
 
 extern "C" {
-// runtime_file.c / runtime_pad.c
+// runtime_file.c / runtime_pad.c / runtime_mods.c
 int runtime_file_host_path(const char* guest, char* out, std::size_t size);
+int runtime_mods_active_count(void);
+int runtime_mods_active_info(int index, char* name_out, std::size_t name_sz,
+                             char* dir_out, std::size_t dir_sz,
+                             char* root_out, std::size_t root_sz);
 int runtime_pad_prompt(const char* name, int prefer_mouse, char* label, int size);
 unsigned runtime_pad_prompt_generation(void);
 int runtime_pad_prompt_device(void);
@@ -130,14 +134,72 @@ u32 Le32(const u8* p) {
 /// and pixel rect of all 21 button symbols for any region or language without hardcoded offsets.
 void LoadGintamaFontAtlases() {
     namespace fs = std::filesystem;
-    char font_root_buf[1024];
-    if (runtime_file_host_path("/app0/system/fontnew", font_root_buf, sizeof(font_root_buf)) != 0) {
-        return;
-    }
-    const fs::path font_root{font_root_buf};
     std::error_code ec;
-    if (!fs::is_directory(font_root, ec)) {
-        return;
+
+    auto ToLowerAscii = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = char(c + 32);
+        }
+        return s;
+    };
+    auto FindChildCi = [&](const fs::path& dir, std::string_view wanted_lower) -> fs::path {
+        std::error_code dec;
+        if (!fs::is_directory(dir, dec) || dec) return {};
+        for (const auto& entry : fs::directory_iterator(dir, dec)) {
+            if (dec) break;
+            std::error_code eec;
+            if (entry.is_symlink(eec) || eec || !entry.is_directory(eec) || eec) continue;
+            if (ToLowerAscii(entry.path().filename().string()) == wanted_lower) {
+                return entry.path();
+            }
+        }
+        return {};
+    };
+
+    std::vector<std::string> lang_dirs;
+    auto AddLangDir = [&](const std::string& name) {
+        if (name.empty() || name[0] == '.') return;
+        const std::string low = ToLowerAscii(name);
+        for (const auto& existing : lang_dirs) {
+            if (ToLowerAscii(existing) == low) return;
+        }
+        lang_dirs.push_back(name);
+    };
+    auto CollectLangSubdirs = [&](const fs::path& font_root) {
+        std::error_code dec;
+        if (!fs::is_directory(font_root, dec) || dec) return;
+        for (const auto& entry : fs::directory_iterator(font_root, dec)) {
+            if (dec) break;
+            std::error_code eec;
+            if (!entry.is_symlink(eec) && !eec && entry.is_directory(eec) && !eec) {
+                AddLangDir(entry.path().filename().string());
+            }
+        }
+    };
+
+    // 1. Collect language folders from base /app0/system/fontnew
+    char font_root_buf[1024];
+    if (runtime_file_host_path("/app0/system/fontnew", font_root_buf, sizeof(font_root_buf)) == 0) {
+        CollectLangSubdirs(fs::path{font_root_buf});
+    }
+    // 2. Also collect language folders added by active mods (e.g. English mod on CUSA08201)
+    const int active_mods = runtime_mods_active_count();
+    for (int m = 0; m < active_mods; ++m) {
+        char mod_root_buf[1800] = "";
+        if (!runtime_mods_active_info(m, nullptr, 0, nullptr, 0, mod_root_buf, sizeof(mod_root_buf))) {
+            continue;
+        }
+        if (!mod_root_buf[0]) continue;
+        const fs::path sys_dir = FindChildCi(fs::path{mod_root_buf}, "system");
+        if (sys_dir.empty()) continue;
+        const fs::path mod_font_root = FindChildCi(sys_dir, "fontnew");
+        if (!mod_font_root.empty()) {
+            CollectLangSubdirs(mod_font_root);
+        }
+    }
+    // 3. Fallback standard Gintama language folders
+    for (const char* def_lang : {"jp", "eng", "han", "kor", "cht"}) {
+        AddLangDir(def_lang);
     }
 
     struct CodeMap {
@@ -187,11 +249,17 @@ void LoadGintamaFontAtlases() {
 
     u32 total_pages = 0;
     u32 total_cells = 0;
-    for (const auto& entry : fs::directory_iterator(font_root, ec)) {
-        if (!entry.is_directory(ec)) continue;
-        for (const char* suffix : {"00", "01"}) {
-            const fs::path bin_path = entry.path() / (std::string("fontBinary_ps4_") + suffix + ".bin");
-            const fs::path gnf_path = entry.path() / (std::string("fontImage_ps4_") + suffix + ".gnf");
+    for (const auto& lang : lang_dirs) {
+        for (const char* suffix : {"00", "01", "02"}) {
+            const std::string bin_guest = "/app0/system/fontnew/" + lang + "/fontBinary_ps4_" + suffix + ".bin";
+            const std::string gnf_guest = "/app0/system/fontnew/" + lang + "/fontImage_ps4_" + suffix + ".gnf";
+            char bin_host[1024], gnf_host[1024];
+            if (runtime_file_host_path(bin_guest.c_str(), bin_host, sizeof(bin_host)) != 0 ||
+                runtime_file_host_path(gnf_guest.c_str(), gnf_host, sizeof(gnf_host)) != 0) {
+                continue;
+            }
+            const fs::path bin_path{bin_host};
+            const fs::path gnf_path{gnf_host};
             if (!fs::is_regular_file(bin_path, ec) || !fs::is_regular_file(gnf_path, ec)) continue;
 
             std::vector<u8> bin, gnf;

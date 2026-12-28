@@ -51,6 +51,8 @@ unsigned runtime_pad_prompt_generation() { return 0; }
 int runtime_pad_mouse_look() { return 0; }
 int runtime_pad_prompt(const char*, int, char*, int) { return 0; }
 int runtime_file_host_path(const char*, char*, size_t) { return -1; }
+int runtime_mods_active_count() { return 0; }
+int runtime_mods_active_info(int, char*, size_t, char*, size_t, char*, size_t) { return 0; }
 void runtime_re_watch(uint64_t) {}
 const char* runtime_cheats_title_id() { return ""; }
 const char* runtime_cheats_app_ver() { return ""; }
