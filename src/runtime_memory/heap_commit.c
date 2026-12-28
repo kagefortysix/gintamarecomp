@@ -192,7 +192,12 @@ static void discard_locked(uint64_t phys, uint64_t size) {
 void runtime_memory_discard_direct(uint64_t phys, uint64_t size) {
 #ifdef _WIN32
     write_lock();
-    discard_locked(phys,size);
+    /* Only discard pages belonging to a decommitted deferred heap slice, never a live allocation
+     * whose speculative pre-chunk was released by release_pre_chunks(). */
+    if (deferred_end > deferred_phys && phys >= deferred_phys &&
+        phys < deferred_end && size <= deferred_end - phys) {
+        discard_locked(phys,size);
+    }
     write_unlock();
 #else
     (void)phys; (void)size; /* the memfd's hole is there already */

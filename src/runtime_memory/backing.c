@@ -131,8 +131,9 @@ static void import_chunks_unlocked(uint64_t phys, uint64_t size) {
     if (locked<0) { const char *e=bb_env("BB_DIRECT_IMPORT_LOCKED"); locked=e && e[0]=='1'; }
     memset(pre_chunks,0,sizeof(pre_chunks));
     if (locked || exclusive_depth!=1 || !whole_chunks || !chunk_alloc || !chunk_fds || private_import ||
-        phys>=POOL_SIZE || (lazy_game && phys<GAME_POOL_SIZE) || in_host_only(phys)) return;
+        region_count>=MAX_REGIONS || phys>=POOL_SIZE || (lazy_game && phys<GAME_POOL_SIZE) || in_host_only(phys)) return;
     uint64_t gaps[8][2]; size_t count=0;
+    const size_t max_gaps=(MAX_REGIONS-region_count)<8 ? (MAX_REGIONS-region_count) : 8;
     const uint64_t end=phys+size<POOL_SIZE ? phys+size : POOL_SIZE;
     for (uint64_t at=phys;at<end;) {
         uint64_t next;
@@ -140,9 +141,9 @@ static void import_chunks_unlocked(uint64_t phys, uint64_t size) {
         if (r) { at=r->phys+r->size; continue; }
         const uint64_t gap_end=next<end ? next : end;
         if (deferred_end>deferred_phys && at<deferred_end && deferred_phys<gap_end) {
-            if (at<deferred_phys && count<8) { gaps[count][0]=at; gaps[count][1]=deferred_phys-at; ++count; }
-            if (deferred_end<gap_end && count<8) { gaps[count][0]=deferred_end; gaps[count][1]=gap_end-deferred_end; ++count; }
-        } else if (count<8) { gaps[count][0]=at; gaps[count][1]=gap_end-at; ++count; }
+            if (at<deferred_phys && count<max_gaps) { gaps[count][0]=at; gaps[count][1]=deferred_phys-at; ++count; }
+            if (deferred_end<gap_end && count<max_gaps) { gaps[count][0]=deferred_end; gaps[count][1]=gap_end-deferred_end; ++count; }
+        } else if (count<max_gaps) { gaps[count][0]=at; gaps[count][1]=gap_end-at; ++count; }
         at=gap_end;
     }
     if (!count) return;

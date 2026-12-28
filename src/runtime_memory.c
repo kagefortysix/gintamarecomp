@@ -177,16 +177,20 @@ typedef struct { uint64_t phys, size; int fd; uintptr_t va; } Region;
 #define CHUNK_PRIVATE (-4)
 typedef int (*GuestChunkImport)(uint64_t phys, uint64_t size, void *pointer);
 static GuestChunkImport private_import;
-#define MAX_REGIONS 256
+#define MAX_REGIONS 4096
 static Region regions[MAX_REGIONS];
 static size_t region_count;
 /* The region holding phys (sorted by phys), or NULL; *next: start of the next region above. */
 static const Region *region_at(uint64_t phys, uint64_t *next) {
     *next=POOL_SIZE;
-    for (size_t i=0;i<region_count;++i) {
-        if (phys<regions[i].phys) { *next=regions[i].phys; return NULL; }
-        if (phys<regions[i].phys+regions[i].size) return &regions[i];
+    size_t lo=0, hi=region_count;
+    while (lo<hi) {
+        const size_t mid=lo+(hi-lo)/2;
+        if (regions[mid].phys<=phys) lo=mid+1;
+        else hi=mid;
     }
+    if (lo>0 && phys<regions[lo-1].phys+regions[lo-1].size) return &regions[lo-1];
+    if (lo<region_count) *next=regions[lo].phys;
     return NULL;
 }
 /* The runtime's address of direct memory phys: its private region's guest address, else the

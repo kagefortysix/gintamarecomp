@@ -87,8 +87,8 @@ static ABI uint64_t ult_runtime_work_area_size(uint32_t max_ulthreads, uint32_t 
     return 4096;
 }
 
-static ABI int32_t ult_runtime_create(void *runtime_out, const char *name, uint32_t max_workers,
-                                      uint32_t max_ulthreads, void *work_area,
+static ABI int32_t ult_runtime_create(void *runtime_out, const char *name, uint32_t max_ulthreads,
+                                      uint32_t max_workers, void *work_area,
                                       const void *opt_param, uint64_t build_ver) {
     (void)max_ulthreads;
     (void)work_area;
@@ -106,7 +106,7 @@ static ABI int32_t ult_runtime_create(void *runtime_out, const char *name, uint3
         pthread_cond_init(&rt->jobs[i].cv, NULL);
     }
 
-    /* Spawn initial persistent workers; more are added on demand up to ULT_MAX_WORKERS. */
+    /* Spawn initial persistent workers matching the game's requested worker count (clamped safely). */
     uint32_t n = max_workers;
     if (n < 6) n = 6;
     if (n > 8) n = 8;

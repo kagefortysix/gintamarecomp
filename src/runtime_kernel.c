@@ -25,6 +25,12 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <x86intrin.h>
+#ifdef _WIN32
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 
@@ -327,6 +333,55 @@ static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); r
 #define EF_CLEAR_PAT 0x20u
 #define EF_MAGIC UINT32_C(0x45564647)
 
+#ifdef _WIN32
+/* winpthreads pthread_cond_timedwait uses 15.6 ms system-tick granularity on Windows, which
+ * turns Gintama Rumble's 500 us loader EventFlag ticks into 30+ seconds of black-screen stalls.
+ * Use per-thread high-resolution waitable timers + Win32 events for ~0.5-1 ms accuracy. */
+typedef struct EfTls {
+    HANDLE wake_ev;
+    HANDLE timer;
+} EfTls;
+
+typedef struct EfWaiter {
+    HANDLE wake_ev;
+    struct EfWaiter *prev;
+    struct EfWaiter *next;
+} EfWaiter;
+
+static pthread_key_t ef_tls_key;
+static pthread_once_t ef_tls_once = PTHREAD_ONCE_INIT;
+static int ef_tls_ready = 0;
+
+static void ef_tls_destroy(void *p) {
+    EfTls *tls = (EfTls *)p;
+    if (!tls) return;
+    if (tls->wake_ev) CloseHandle(tls->wake_ev);
+    if (tls->timer) CloseHandle(tls->timer);
+    free(tls);
+}
+
+static void ef_tls_init_key(void) {
+    if (pthread_key_create(&ef_tls_key, ef_tls_destroy) == 0) ef_tls_ready = 1;
+}
+
+static EfTls *ef_tls_get(void) {
+    pthread_once(&ef_tls_once, ef_tls_init_key);
+    if (!ef_tls_ready) return NULL;
+    EfTls *tls = (EfTls *)pthread_getspecific(ef_tls_key);
+    if (tls) return tls;
+    tls = (EfTls *)calloc(1, sizeof(*tls));
+    if (!tls) return NULL;
+    tls->wake_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    tls->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!tls->timer) tls->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    if (!tls->wake_ev || pthread_setspecific(ef_tls_key, tls) != 0) {
+        ef_tls_destroy(tls);
+        return NULL;
+    }
+    return tls;
+}
+#endif
+
 typedef struct {
     uint32_t magic;
     uint32_t attr;
@@ -336,7 +391,16 @@ typedef struct {
     char name[32];
     pthread_mutex_t mu;
     pthread_cond_t cv;
+#ifdef _WIN32
+    EfWaiter *waiter_head;
+#endif
 } GuestEventFlag;
+
+#ifdef _WIN32
+static void ef_wake_all_locked(GuestEventFlag *ef) {
+    for (EfWaiter *w = ef->waiter_head; w; w = w->next) SetEvent(w->wake_ev);
+}
+#endif
 
 static ABI int32_t kernel_is_neo_mode(void) {
     const char *v=bb_env("BB_NEO_MODE");
@@ -369,9 +433,13 @@ static ABI int32_t ef_create(GuestEventFlag **out,const char *name,uint32_t attr
 static ABI int32_t ef_delete(GuestEventFlag *ef) {
     if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
     pthread_mutex_lock(&ef->mu);
-    ef->canceled=1;
-    pthread_cond_broadcast(&ef->cv);
     ef->magic=0;
+    ef->canceled=1;
+#ifdef _WIN32
+    ef_wake_all_locked(ef);
+#endif
+    pthread_cond_broadcast(&ef->cv);
+    while (ef->waiters>0) pthread_cond_wait(&ef->cv,&ef->mu);
     pthread_mutex_unlock(&ef->mu);
     pthread_cond_destroy(&ef->cv);
     pthread_mutex_destroy(&ef->mu);
@@ -383,6 +451,9 @@ static ABI int32_t ef_set(GuestEventFlag *ef,uint64_t pattern) {
     if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
     pthread_mutex_lock(&ef->mu);
     ef->bits|=pattern;
+#ifdef _WIN32
+    ef_wake_all_locked(ef);
+#endif
     pthread_cond_broadcast(&ef->cv);
     pthread_mutex_unlock(&ef->mu);
     return 0;
@@ -419,8 +490,82 @@ static ABI int32_t ef_poll(GuestEventFlag *ef,uint64_t pat,uint32_t mode,uint64_
 static ABI int32_t ef_wait(GuestEventFlag *ef,uint64_t pat,uint32_t mode,uint64_t *result_pat,uint32_t *timeout_us) {
     if (!ef || ef->magic!=EF_MAGIC) return ERR(3);
     if (!pat) return ERR(22);
-    struct timespec dl={0};
     int has_timeout=(timeout_us!=NULL);
+#ifdef _WIN32
+    EfTls *tls = ef_tls_get();
+    if (tls && tls->wake_ev && (!has_timeout || tls->timer)) {
+        LARGE_INTEGER freq = {0}, deadline = {0};
+        if (has_timeout) {
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&deadline);
+            uint64_t us = (uint64_t)(*timeout_us);
+            uint64_t f = (uint64_t)freq.QuadPart;
+            uint64_t add_ticks = (us / 1000000ull) * f + ((us % 1000000ull) * f + 999999ull) / 1000000ull;
+            deadline.QuadPart += (LONGLONG)add_ticks;
+        }
+        pthread_mutex_lock(&ef->mu);
+        ef->waiters++;
+        int32_t rc = 0;
+        while (!ef->canceled && !ef_matched(ef->bits, pat, mode)) {
+            uint64_t rem_hns = 0;
+            if (has_timeout) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                LONGLONG rem_ticks = deadline.QuadPart - now.QuadPart;
+                if (rem_ticks <= 0) { rc = ERR(60); break; }
+                uint64_t rt = (uint64_t)rem_ticks;
+                uint64_t f = (uint64_t)freq.QuadPart;
+                uint64_t hns = (rt / f) * 10000000ull + ((rt % f) * 10000000ull + f - 1ull) / f;
+                if (hns == 0) hns = 1;
+                if (hns > (uint64_t)INT64_MAX) hns = (uint64_t)INT64_MAX;
+                rem_hns = hns;
+            }
+            ResetEvent(tls->wake_ev);
+            EfWaiter w = { .wake_ev = tls->wake_ev, .prev = NULL, .next = ef->waiter_head };
+            if (ef->waiter_head) ef->waiter_head->prev = &w;
+            ef->waiter_head = &w;
+            pthread_mutex_unlock(&ef->mu);
+
+            if (has_timeout) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)rem_hns;
+                if (SetWaitableTimer(tls->timer, &due, 0, NULL, NULL, FALSE)) {
+                    HANDLE hs[2] = { tls->wake_ev, tls->timer };
+                    WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+                    CancelWaitableTimer(tls->timer);
+                } else {
+                    uint64_t ms64 = (rem_hns + 9999ull) / 10000ull;
+                    DWORD ms = (ms64 == 0) ? 1u : (ms64 >= (uint64_t)INFINITE ? (INFINITE - 1u) : (DWORD)ms64);
+                    WaitForSingleObject(tls->wake_ev, ms);
+                }
+            } else {
+                WaitForSingleObject(tls->wake_ev, INFINITE);
+            }
+
+            pthread_mutex_lock(&ef->mu);
+            if (w.prev) w.prev->next = w.next;
+            else ef->waiter_head = w.next;
+            if (w.next) w.next->prev = w.prev;
+        }
+        uint64_t cur = ef->bits;
+        if (ef->canceled) {
+            rc = ERR(85); /* ECANCELED */
+        } else if (rc == 0) {
+            if (mode & EF_CLEAR_ALL) ef->bits = 0;
+            else if (mode & EF_CLEAR_PAT) ef->bits &= ~pat;
+        }
+        ef->waiters--;
+        if (ef->waiters == 0) {
+            ef->canceled = 0;
+            pthread_cond_broadcast(&ef->cv);
+        }
+        pthread_mutex_unlock(&ef->mu);
+        if (result_pat) *result_pat = cur;
+        if (timeout_us && rc == ERR(60)) *timeout_us = 0;
+        return rc;
+    }
+#endif
+    struct timespec dl={0};
     if (has_timeout) {
         clock_gettime(RUNTIME_COND_CLOCK,&dl);
         uint64_t add_ns=(uint64_t)(*timeout_us)*1000ull;
@@ -443,7 +588,10 @@ static ABI int32_t ef_wait(GuestEventFlag *ef,uint64_t pat,uint32_t mode,uint64_
         else if (mode & EF_CLEAR_PAT) ef->bits&=~pat;
     }
     ef->waiters--;
-    if (ef->waiters==0) ef->canceled=0;
+    if (ef->waiters==0) {
+        ef->canceled=0;
+        pthread_cond_broadcast(&ef->cv);
+    }
     pthread_mutex_unlock(&ef->mu);
     if (result_pat) *result_pat=cur;
     if (timeout_us && rc==ERR(60)) *timeout_us=0;
@@ -457,6 +605,9 @@ static ABI int32_t ef_cancel(GuestEventFlag *ef,uint64_t set_pattern,int32_t *nu
     ef->bits=set_pattern;
     if (ef->waiters>0) {
         ef->canceled=1;
+#ifdef _WIN32
+        ef_wake_all_locked(ef);
+#endif
         pthread_cond_broadcast(&ef->cv);
     }
     pthread_mutex_unlock(&ef->mu);

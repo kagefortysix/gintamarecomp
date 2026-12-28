@@ -507,6 +507,128 @@ void runtime_restart(void) {
 #endif
 }
 
+/* Gintama Rumble (CUSA08201 / CUSA08278 / CUSA08279) has a null-dereference bug in its 8-slot
+ * CRIWARE async small-file preloader (0x2c86a0 on CUSA08201): when all 8 slots are temporarily
+ * busy on fast PC CPUs/high FPS, the free-slot loop exits with r12=NULL and jumps straight into
+ * `movl 0x1c(%r12), %ecx` (SIGSEGV at 0x1C on UltWorker). Compact the loop by 5 bytes (removing
+ * redundant `xor r12d, r12d` + 2-byte `nop`) so the full-table branch jumps cleanly to the
+ * function's `xor eax, eax; ret` epilogue (return 0 = busy, retry next tick). */
+static void patch_gintama_async_open_null_slot(unsigned char *image, const Segment *segments, uint64_t ns) {
+    static const unsigned char orig[30] = {
+        0x45, 0x31, 0xe4,                         /* xorl %r12d, %r12d */
+        0x31, 0xd2,                               /* xorl %edx, %edx */
+        0x66, 0x90,                               /* nop */
+        0x83, 0x7b, 0x1c, 0x00,                   /* cmpl $0, 0x1c(%rbx) */
+        0x74, 0x11,                               /* je +0x11 */
+        0x48, 0xff, 0xc2,                         /* incq %rdx */
+        0x48, 0x81, 0xc3, 0x48, 0x00, 0x01, 0x00, /* addq $0x10048, %rbx */
+        0x48, 0x39, 0xca,                         /* cmpq %rcx, %rdx */
+        0x7c, 0xeb,                               /* jl -0x15 */
+        0xeb, 0x09,                               /* jmp +0x09 (falls through with r12=0!) */
+    };
+    static const unsigned char after_sig[3] = { 0x49, 0x89, 0xdc }; /* movq %rbx, %r12 */
+    static const unsigned char epi_sig[9] = {
+        0x31, 0xc0,                   /* xorl %eax, %eax */
+        0x48, 0x8b, 0x0e,             /* movq (%rsi), %rcx */
+        0x48, 0x3b, 0x4d, 0xd0,       /* cmpq -0x30(%rbp), %rcx */
+    };
+    static const unsigned char fixed[30] = {
+        0x31, 0xd2,                               /* xorl %edx, %edx */
+        0x83, 0x7b, 0x1c, 0x00,                   /* cmpl $0, 0x1c(%rbx) */
+        0x74, 0x16,                               /* je +0x16 (-> +0x1e: movq %rbx, %r12) */
+        0x48, 0xff, 0xc2,                         /* incq %rdx */
+        0x48, 0x81, 0xc3, 0x48, 0x00, 0x01, 0x00, /* addq $0x10048, %rbx */
+        0x48, 0x39, 0xca,                         /* cmpq %rcx, %rdx */
+        0x7c, 0xeb,                               /* jl -0x15 (-> +0x02) */
+        0xe9, 0xa5, 0x01, 0x00, 0x00,             /* jmp +0x1a5 (-> +0x1c1: return 0) */
+        0x90, 0x90,                               /* nop; nop */
+    };
+    const uint64_t epi_off = 0x1c1;
+    for (uint64_t i = 0; i < ns; ++i) {
+        if (!(segments[i].flags & 1) || segments[i].size < epi_off + sizeof(epi_sig)) continue;
+        unsigned char *seg = image + segments[i].address;
+        uint64_t limit = segments[i].size - (epi_off + sizeof(epi_sig));
+        for (uint64_t off = 0; off <= limit; ++off) {
+            if (seg[off] == orig[0] &&
+                memcmp(seg + off, orig, sizeof(orig)) == 0 &&
+                memcmp(seg + off + sizeof(orig), after_sig, sizeof(after_sig)) == 0 &&
+                memcmp(seg + off + epi_off, epi_sig, sizeof(epi_sig)) == 0) {
+                const uint64_t at = segments[i].address + off;
+                const uint64_t first = at & ~(uint64_t)(page_size - 1);
+                protect(image + first, (size_t)(round_page(at + sizeof(fixed)) - first), 7);
+                memcpy(seg + off, fixed, sizeof(fixed));
+                printf("Runtime: patched Gintama async-loader null-slot fallthrough at +0x%" PRIx64 "\n",
+                       at);
+                return;
+            }
+        }
+    }
+}
+
+/* Gintama Rumble (CUSA08201 / CUSA08278 / CUSA08279) has a race in CResManager::IsAllLoaded
+ * (0x50250 on v01.00, 0x55a80 on v01.06): the load and decompress worker threads check
+ * load_queue_count (+0x18) and decompress_queue_count (+0x1c) without locking against
+ * ClearEventFlag(), so ef1/ef2 can spuriously read as idle while a file is still queued.
+ * IsAllLoaded then returns true (and on v01.00 kills/joins the loader threads), leaving
+ * CResManager::GetData() returning NULL and crashing at 0x2825b0 / 0x116699.
+ * Replace the redundant second SetEventFlag(ef1, 1) + async branch with explicit checks
+ * that load_queue_count (+0x18) is 0 and, when async_mode (+0x7c) is set,
+ * decompress_queue_count (+0x1c) is also 0 before returning true. */
+static void patch_gintama_resmgr_is_all_loaded(unsigned char *image, const Segment *segments, uint64_t ns) {
+    static const unsigned char hdr[6] = { 0x41, 0x8a, 0x47, 0x7c, 0x84, 0xc0 }; /* movb 0x7c(%r15),%al; testb %al,%al */
+    static const unsigned char mid[8] = { 0x41, 0x80, 0x7f, 0x7c, 0x00, 0xb3, 0x01, 0x74 }; /* cmpb $0,0x7c(%r15); movb $1,%bl; je */
+    for (uint64_t i = 0; i < ns; ++i) {
+        if (!(segments[i].flags & 1) || segments[i].size < 64) continue;
+        unsigned char *seg = image + segments[i].address;
+        uint64_t limit = segments[i].size - 52;
+        for (uint64_t off = 4; off <= limit; ++off) {
+            if (seg[off] != hdr[0] || memcmp(seg + off, hdr, sizeof(hdr)) != 0) continue;
+            if (seg[off - 4] != 0x85 || seg[off - 3] != 0xc0 || seg[off - 2] != 0x74) continue;
+            uint64_t site;
+            int prev_jne;
+            if (seg[off - 1] == 0x0c && seg[off + 6] == 0x0f && seg[off + 7] == 0x85) {
+                site = off + 12;
+                prev_jne = -6;
+            } else if (seg[off - 1] == 0x08 && seg[off + 6] == 0x75) {
+                site = off + 8;
+                prev_jne = -2;
+            } else {
+                continue;
+            }
+            if (site + 39 > segments[i].size) continue;
+            unsigned char *p = seg + site;
+            if (p[0] != 0x48 || p[1] != 0x8d || p[2] != 0x3d ||
+                p[7] != 0xbe || p[8] != 0x01 || p[9] != 0x00 || p[10] != 0x00 || p[11] != 0x00 ||
+                p[12] != 0xe8 ||
+                memcmp(p + 17, mid, sizeof(mid)) != 0 ||
+                p[26] != 0x48 || p[27] != 0x8d || p[28] != 0x3d ||
+                p[33] != 0xbe || p[34] != 0x01 || p[35] != 0x00 || p[36] != 0x00 || p[37] != 0x00 ||
+                p[38] != 0xe8) {
+                continue;
+            }
+            unsigned char orig_rel8 = p[25];
+            unsigned char fixed[26] = {
+                0x41, 0x83, 0x7f, 0x18, 0x00,         /* cmpl $0, 0x18(%r15) */
+                0x75, (unsigned char)(prev_jne - 7),  /* jne  prev_jne (-> return 0, ebx=0) */
+                0x41, 0x80, 0x7f, 0x7c, 0x00,         /* cmpb $0, 0x7c(%r15) (clears CF) */
+                0x74, 0x08,                           /* je   +22 (sync: skip 0x1c check, CF=0) */
+                0x41, 0x83, 0x7f, 0x1c, 0x00,         /* cmpl $0, 0x1c(%r15) */
+                0x75, (unsigned char)(prev_jne - 21), /* jne  prev_jne (-> return 0, ebx=0) */
+                0xf9,                                 /* stc  (async: CF=1) */
+                0xb3, 0x01,                           /* movb $1, %bl (preserves CF) */
+                0x73, orig_rel8,                      /* jnc  epilogue (sync jumps, async falls through) */
+            };
+            const uint64_t at = segments[i].address + site;
+            const uint64_t first = at & ~(uint64_t)(page_size - 1);
+            protect(image + first, (size_t)(round_page(at + sizeof(fixed)) - first), 7);
+            memcpy(p, fixed, sizeof(fixed));
+            printf("Runtime: patched Gintama CResManager::IsAllLoaded queue-count check at +0x%" PRIx64 "\n",
+                   at);
+            return;
+        }
+    }
+}
+
 static void get_exe_dir(char *out, size_t sz) {
     out[0] = 0;
 #ifdef _WIN32
@@ -843,6 +965,8 @@ int main(int argc, char **argv) {
     runtime_net_image_mapped(image, size); /* online modules that read the original code */
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (!cpu_only) bbgpu_patch_image(image, size);
+    patch_gintama_async_open_null_slot(image, segments, ns);
+    patch_gintama_resmgr_is_all_loaded(image, segments, ns);
 #ifdef _WIN32
     patch_guest_tls(segments, ns);
 #endif
