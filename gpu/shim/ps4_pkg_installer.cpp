@@ -218,6 +218,21 @@ bool CreateConfinedDirectories(const fs::path& base, const fs::path& rel, std::s
     return true;
 }
 
+const char* FixedSysEntryName(uint32_t id) {
+    switch (id) {
+        case 0x0400u: return "license.dat";
+        case 0x0401u: return "license.info";
+        case 0x0402u: return "nptitle.dat";
+        case 0x0403u: return "npbind.dat";
+        case 0x0404u: return "selfinfo.dat";
+        case 0x0406u: return "imageinfo.dat";
+        case 0x0407u: return "target-deltainfo.dat";
+        case 0x0408u: return "origin-deltainfo.dat";
+        case 0x0409u: return "psreserved.dat";
+        default: return nullptr;
+    }
+}
+
 bool ParsePkgHeaderAndEntries(const RandomAccessFile& file, Ps4PkgInfo& info,
                               std::vector<PkgEntry>& entries, std::string& err) {
     if (file.file_size < 0x500) {
@@ -286,11 +301,13 @@ bool ParsePkgHeaderAndEntries(const RandomAccessFile& file, Ps4PkgInfo& info,
     }
 
     for (auto& e : entries) {
-        if (e.fn_off < names_blob.size() && e.id >= 0x1000u) {
+        if (e.id >= 0x1000u && e.fn_off < names_blob.size()) {
             const char* p = reinterpret_cast<const char*>(names_blob.data() + e.fn_off);
             const size_t maxn = names_blob.size() - e.fn_off;
             const char* nul = static_cast<const char*>(std::memchr(p, '\0', maxn));
             if (nul) e.name.assign(p, size_t(nul - p));
+        } else if (const char* fixed = FixedSysEntryName(e.id)) {
+            e.name = fixed;
         }
     }
 
@@ -991,10 +1008,11 @@ bool InstallPs4Pkg(const fs::path& pkg_path, const fs::path& dest_dir,
         return false;
     }
 
-    // Also include sce_sys/ entries from PKG entry table with strict bounds validation.
+    // Also include sce_sys/ entries from PKG entry table (fixed-ID 0x0400..0x0409 metadata such
+    // as npbind.dat/nptitle.dat/license.dat plus named >= 0x1000 entries) with strict bounds checks.
     std::vector<const PkgEntry*> sys_entries;
     for (const auto& e : entries) {
-        if (e.id >= 0x1000u && !e.name.empty() && IsSafeRelPath(e.name) && e.size > 0) {
+        if (e.id >= 0x0400u && !e.name.empty() && IsSafeRelPath(e.name) && e.size > 0) {
             const bool is_enc = (e.flags1 & 0x80000000u) != 0;
             const uint64_t read_sz = is_enc ? ((uint64_t(e.size) + 15ull) & ~15ull) : uint64_t(e.size);
             if (read_sz > kMaxSysEntrySize || uint64_t(e.offset) > file.file_size ||
@@ -1069,9 +1087,7 @@ bool InstallPs4Pkg(const fs::path& pkg_path, const fs::path& dest_dir,
         }
     };
 
-    // 4. Extract sce_sys/ files into staging.
-    uint8_t dk3[32];
-    ComputeFpkgKey(info.content_id, passcode, 3, dk3);
+    // 4. Extract sce_sys/ files into staging (deriving each encrypted entry's key index from flags2).
     for (const PkgEntry* e : sys_entries) {
         if (progress.cancel_requested.load(std::memory_order_relaxed)) {
             CleanupStage();
@@ -1093,10 +1109,15 @@ bool InstallPs4Pkg(const fs::path& pkg_path, const fs::path& dest_dir,
             err = "Failed to read PKG entry sce_sys/" + e->name;
             return false;
         }
-        if (is_enc && !DecryptPkgEntryAesCbc(*e, dk3, buf)) {
-            CleanupStage();
-            err = "Failed to decrypt PKG entry sce_sys/" + e->name;
-            return false;
+        if (is_enc) {
+            uint8_t dk[32];
+            const uint32_t key_idx = (e->flags2 & 0xF000u) >> 12;
+            ComputeFpkgKey(info.content_id, passcode, key_idx, dk);
+            if (!DecryptPkgEntryAesCbc(*e, dk, buf)) {
+                CleanupStage();
+                err = "Failed to decrypt PKG entry sce_sys/" + e->name;
+                return false;
+            }
         }
         std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
         if (!out || !out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(e->size))) {
