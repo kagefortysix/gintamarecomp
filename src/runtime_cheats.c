@@ -39,11 +39,15 @@ typedef struct {
     const char *name;
     const char *description;
     const char *aob;       /* space-separated hex bytes or "??" wildcards */
-    size_t patch_delta;    /* byte offset from AOB start to patch site */
-    size_t patch_len;      /* bytes replaced at patch site */
-    const char *orig_hex;  /* expected original bytes (safety verification) */
-    const char *on_hex;    /* inline replacement bytes (when cave_hex == NULL) */
+    size_t patch_delta;    /* byte offset from AOB start to patch site 1 */
+    size_t patch_len;      /* bytes replaced at patch site 1 */
+    const char *orig_hex;  /* expected original bytes at site 1 (safety verification) */
+    const char *on_hex;    /* inline replacement bytes at site 1 (when cave_hex == NULL) */
     const char *cave_hex;  /* cave body before trailing E9 rel32 return jump (or NULL) */
+    size_t patch2_delta;   /* optional second inline patch site offset from AOB start */
+    size_t patch2_len;     /* bytes replaced at site 2 (0 if unused) */
+    const char *orig2_hex; /* expected original bytes at site 2 (or NULL) */
+    const char *on2_hex;   /* inline replacement bytes at site 2 (or NULL) */
 } BuiltinCheatSpec;
 
 /* Verified 33/33 unique 1-hit AOBs across CUSA08201 (v01.00), CUSA08278 (v01.00), CUSA08279 (v01.06).
@@ -51,14 +55,22 @@ typedef struct {
  * struct displacements are hardcoded. */
 static const BuiltinCheatSpec kBuiltinSpecs[] = {
     {
+        /* Fighter::AddHP: repurposes the Hell Rumble player-only no-heal filter (vtable IsPlayer()
+         * at +0xa38 in v01.00 / +0xa60 in v01.06) to block player damage (delta <= 0) instead of
+         * healing, leaving HUD initialization, healing items, and enemy damage completely intact. */
         "inf_health",
         "Infinite Health",
-        "Player health never decreases in battle.",
-        "fc 11 48 20 c5 fc 11 00 c5 f8 10 47",
-        4, 4,
-        "c5 fc 11 00",
-        "90 90 90 90",
-        NULL
+        "Player takes no damage in battle (healing & enemy damage unaffected).",
+        "80 78 58 00 74 2d 48 8b 03 48 89 df c5 f8 29 55 d0 "
+        "ff 90 ?? 0a 00 00 c5 f8 28 55 d0 c5 f0 57 c9 84 c0 "
+        "c5 f2 c2 c2 01 75 04 c5 f8 28 ca c4 e3 69 4a d1 00",
+        4, 2,
+        "74 2d",
+        "90 90",
+        NULL,
+        34, 5,
+        "c5 f2 c2 c2 01",
+        "c5 f2 c2 c2 05"
     },
     {
         "max_special_1hit",
@@ -68,7 +80,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 8,
         "c5 fa 11 83 f8 15 00 00",
         "c5 fa 11 93 f8 15 00 00",
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
     {
         "inf_special",
@@ -78,7 +91,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 8,
         "c5 fa 11 87 f8 15 00 00",
         "90 90 90 90 90 90 90 90",
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
     {
         "max_awakening_1hit",
@@ -88,7 +102,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 8,
         "c5 fa 11 83 f0 15 00 00",
         "c5 fa 11 8b f0 15 00 00",
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
     {
         "inf_awakening",
@@ -98,7 +113,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 6,
         "89 87 f0 15 00 00",
         "90 90 90 90 90 90",
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
     {
         "awakening_always_on",
@@ -108,7 +124,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         0, 8,
         "c5 f8 57 c0 c5 fa 5f c1",
         NULL,
-        "51 b9 00 00 c8 42 c5 f9 6e c1 59" /* push rcx; mov ecx, 100.0f; vmovd xmm0, ecx; pop rcx */
+        "51 b9 00 00 c8 42 c5 f9 6e c1 59", /* push rcx; mov ecx, 100.0f; vmovd xmm0, ecx; pop rcx */
+        0, 0, NULL, NULL
     },
     {
         "awakening_always_active",
@@ -121,7 +138,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         80, 8,
         "c5 fa 11 83 e4 15 00 00",
         "90 90 90 90 90 90 90 90",
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
     {
         "inf_pachi",
@@ -131,7 +149,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         12, 6,
         "0f 4f f2 45 85 f6",
         NULL,
-        "be 7f 96 98 00 45 85 f6" /* mov esi, 9999999; test r14d, r14d */
+        "be 7f 96 98 00 45 85 f6", /* mov esi, 9999999; test r14d, r14d */
+        0, 0, NULL, NULL
     },
     {
         "max_cp",
@@ -141,7 +160,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         12, 7,
         "48 63 c7 48 c1 e0 05",
         NULL,
-        "66 be 0f 27 48 63 c7 48 c1 e0 05" /* mov si, 9999; movsxd rax, edi; shl rax, 5 */
+        "66 be 0f 27 48 63 c7 48 c1 e0 05", /* mov si, 9999; movsxd rax, edi; shl rax, 5 */
+        0, 0, NULL, NULL
     },
     {
         "max_combo",
@@ -151,7 +171,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 6,
         "8d 41 01 c1 e9 10",
         NULL,
-        "b8 ff 7f 00 00 c1 e9 10" /* mov eax, 32767; shr ecx, 16 */
+        "b8 ff 7f 00 00 c1 e9 10", /* mov eax, 32767; shr ecx, 16 */
+        0, 0, NULL, NULL
     },
     {
         "max_kills",
@@ -161,7 +182,8 @@ static const BuiltinCheatSpec kBuiltinSpecs[] = {
         4, 8,
         "b8 ff ff ff ff 0f 42 c2",
         "b8 9f 86 01 00 90 90 90", /* mov eax, 99999; nop; nop; nop */
-        NULL
+        NULL,
+        0, 0, NULL, NULL
     },
 };
 
@@ -1082,8 +1104,25 @@ void runtime_cheats_init(unsigned char *image, size_t image_size, size_t text_si
                     size_t on_len = parse_hex_bytes(sp->on_hex, ln->patch, sizeof(ln->patch));
                     ok = (on_len == sp->patch_len);
                 }
-                if (ok) {
+                if (ok && sp->patch2_len > 0) {
+                    unsigned char exp2[MAX_PATCH_BYTES];
+                    size_t exp2_len = sp->orig2_hex ? parse_hex_bytes(sp->orig2_hex, exp2, sizeof(exp2)) : 0;
+                    size_t on2_len = sp->on2_hex ? parse_hex_bytes(sp->on2_hex, entry.lines[1].patch, sizeof(entry.lines[1].patch)) : 0;
+                    if (exp2_len == sp->patch2_len && on2_len == sp->patch2_len &&
+                        sp->patch2_delta <= text_size - hit &&
+                        sp->patch2_len <= text_size - hit - sp->patch2_delta &&
+                        memcmp(image + hit + sp->patch2_delta, exp2, sp->patch2_len) == 0) {
+                        entry.lines[1].offset = hit + sp->patch2_delta;
+                        entry.lines[1].len = sp->patch2_len;
+                        memcpy(entry.lines[1].orig, exp2, sp->patch2_len);
+                        entry.line_count = 2;
+                    } else {
+                        ok = 0;
+                    }
+                } else if (ok) {
                     entry.line_count = 1;
+                }
+                if (ok) {
                     entry.info.available = 1;
                     entry.info.patch_offset = ln->offset;
                 }
