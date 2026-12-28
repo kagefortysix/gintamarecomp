@@ -38,7 +38,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 | Platform | Status | Notes |
 |---|---|---|
 | **Windows x64** | **Tested & Verified** | Tested on AMD Radeon RX 5700 XT across all 3 Title IDs. |
-| **Linux x64** | **Experimental (CI Build)** | Self-contained portable `.tar.gz` built via GitHub Actions (GCC 14) with bundled runtime libraries. Reports & feedback on native Linux / Steam Deck are welcome on [Discord](https://discord.gg/DdMftXyfhT)! |
+| **Linux x64** | **Tested & Verified** | Tested natively on AMD Radeon RX 5700 XT (Mesa RADV). Self-contained portable `.tar.gz` built via GitHub Actions (GCC 14) with bundled runtime libraries. |
 
 ---
 
@@ -121,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\run_gintama.ps1 -Play -GameDir "D:\ps
 Package a portable Windows ZIP locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.2.0"
+powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.2.1"
 ```
 
 ### Linux x64
