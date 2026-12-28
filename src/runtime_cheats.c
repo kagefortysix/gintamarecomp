@@ -1066,18 +1066,31 @@ static int cmp_str_ptr(const void *a, const void *b) {
 static void load_cheats_from_dir(const char *dir_path, const char *bundled_mod_name) {
     DIR *d = opendir(dir_path);
     if (!d) return;
-    char *names_list[128];
+    char **names_list = NULL;
     size_t name_count = 0;
+    size_t name_cap = 0;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && name_count < 128) {
+    while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         if (!ends_with_ci(de->d_name, ".shn") && !ends_with_ci(de->d_name, ".json")) continue;
+        if (name_count == name_cap) {
+            size_t new_cap = name_cap ? (name_cap * 2u) : 32u;
+            char **grown = (char **)realloc(names_list, new_cap * sizeof(char *));
+            if (!grown) {
+                fprintf(stderr, "Cheats: out of memory listing %s; skipping remaining files\n", dir_path);
+                break;
+            }
+            names_list = grown;
+            name_cap = new_cap;
+        }
         size_t len = strlen(de->d_name) + 1;
         char *copy = (char *)malloc(len);
-        if (copy) {
-            memcpy(copy, de->d_name, len);
-            names_list[name_count++] = copy;
+        if (!copy) {
+            fprintf(stderr, "Cheats: out of memory copying '%s' in %s\n", de->d_name, dir_path);
+            break;
         }
+        memcpy(copy, de->d_name, len);
+        names_list[name_count++] = copy;
     }
     closedir(d);
 
@@ -1094,6 +1107,7 @@ static void load_cheats_from_dir(const char *dir_path, const char *bundled_mod_n
         }
     }
     for (size_t i = 0; i < name_count; ++i) free(names_list[i]);
+    free(names_list);
 }
 
 void runtime_cheats_init(unsigned char *image, size_t image_size, size_t text_size,
