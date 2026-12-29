@@ -65,6 +65,8 @@ int bb_fstatat(int dir, const char* path, struct bb_stat* out, int flags);
 int bb_open(const char* path, int flags, ...);
 int bb_openat(int dir, const char* path, int flags, ...);
 int bb_close(int fd);
+ssize_t bb_read(int fd, void* buffer, size_t size);
+ssize_t bb_write(int fd, const void* buffer, size_t size);
 ssize_t bb_pread(int fd, void* buffer, size_t size, int64_t offset);
 ssize_t bb_pwrite(int fd, const void* buffer, size_t size, int64_t offset);
 int bb_fsync(int fd);
@@ -78,6 +80,8 @@ ssize_t bb_readlink(const char* path, char* out, size_t size);
 #define open bb_open
 #define openat bb_openat
 #define close bb_close
+#define read(fd, buf, count) bb_read(fd, buf, count)
+#define write(fd, buf, count) bb_write(fd, buf, count)
 #define pread bb_pread
 #define pwrite bb_pwrite
 #define fsync bb_fsync

@@ -3,6 +3,7 @@
 // bbport Windows: the file calls of bbport_posix_c.h (the runtime's) with Linux semantics.
 #include <windows.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <bcrypt.h>
 #include <fcntl.h>
@@ -46,8 +48,8 @@ std::string Narrow(const wchar_t* wide) {
     return out;
 }
 
-void SetErrnoFromWin32() {
-    switch (GetLastError()) {
+void SetErrnoFromWin32(DWORD error = GetLastError()) {
+    switch (error) {
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_NAME:
@@ -56,6 +58,10 @@ void SetErrnoFromWin32() {
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
         errno = EACCES;
+        break;
+    case ERROR_NOACCESS:
+    case ERROR_INVALID_USER_BUFFER:
+        errno = EFAULT;
         break;
     case ERROR_ALREADY_EXISTS:
     case ERROR_FILE_EXISTS:
@@ -78,6 +84,34 @@ constexpr int DirectoryFdBase = 0x40000000;
 std::mutex directories_mutex;
 std::unordered_map<int, std::string> directories;
 int next_directory = DirectoryFdBase;
+
+// Track descriptors opened with O_APPEND so bb_write preserves POSIX append-to-EOF semantics.
+// Fast-path atomic count avoids locking when no append descriptors are open (including stderr in
+// signal/exception handlers).
+std::mutex append_fds_mutex;
+std::unordered_set<int> append_fds;
+std::atomic<size_t> append_fd_count{0};
+
+void MarkAppendFd(int fd) {
+    std::scoped_lock lock{append_fds_mutex};
+    if (append_fds.insert(fd).second) {
+        append_fd_count.store(append_fds.size(), std::memory_order_release);
+    }
+}
+
+void UnmarkAppendFd(int fd) {
+    if (append_fd_count.load(std::memory_order_acquire) == 0) return;
+    std::scoped_lock lock{append_fds_mutex};
+    if (append_fds.erase(fd) != 0) {
+        append_fd_count.store(append_fds.size(), std::memory_order_release);
+    }
+}
+
+bool IsAppendFd(int fd) {
+    if (fd <= 2 || append_fd_count.load(std::memory_order_acquire) == 0) return false;
+    std::scoped_lock lock{append_fds_mutex};
+    return append_fds.find(fd) != append_fds.end();
+}
 
 bool IsDirectoryFd(int fd) {
     return fd >= DirectoryFdBase;
@@ -175,6 +209,9 @@ int OpenPath(const std::string& path, int flags, int mode) {
         errno = error;
         return -1;
     }
+    if (flags & _O_APPEND) {
+        MarkAppendFd(fd);
+    }
     return fd;
 }
 
@@ -245,25 +282,108 @@ int bb_close(int fd) {
         std::scoped_lock lock{directories_mutex};
         return directories.erase(fd) ? 0 : (errno = EBADF, -1);
     }
+    UnmarkAppendFd(fd);
     return _close(fd);
 }
 
-ssize_t bb_pread(int fd, void* buffer, size_t size, int64_t offset) {
+ssize_t bb_read(int fd, void* buffer, size_t size) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (IsDirectoryFd(fd)) {
+        errno = EISDIR;
+        return -1;
+    }
+    if (size == 0) return 0;
     const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    OVERLAPPED at{};
-    at.Offset = DWORD(offset);
-    at.OffsetHigh = DWORD(uint64_t(offset) >> 32);
+    if (file == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
     DWORD done = 0;
-    if (!ReadFile(file, buffer, DWORD(size > 0x7fffffff ? 0x7fffffff : size), &done, &at)) {
-        if (GetLastError() == ERROR_HANDLE_EOF) return 0;
+    if (!ReadFile(file, buffer, DWORD(size > 0x7fffffff ? 0x7fffffff : size), &done, nullptr)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF || error == ERROR_BROKEN_PIPE) return 0;
+        SetErrnoFromWin32(error);
+        return -1;
+    }
+    return ssize_t(done);
+}
+
+ssize_t bb_write(int fd, const void* buffer, size_t size) {
+    if (fd < 0 || IsDirectoryFd(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    if (size == 0) return 0;
+    const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (file == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    DWORD done = 0;
+    OVERLAPPED append_at{};
+    OVERLAPPED* overlapped = nullptr;
+    if (IsAppendFd(fd)) {
+        append_at.Offset = 0xFFFFFFFFu;
+        append_at.OffsetHigh = 0xFFFFFFFFu;
+        overlapped = &append_at;
+    }
+    if (!WriteFile(file, buffer, DWORD(size > 0x7fffffff ? 0x7fffffff : size), &done, overlapped)) {
         SetErrnoFromWin32();
         return -1;
     }
     return ssize_t(done);
 }
 
-ssize_t bb_pwrite(int fd, const void* buffer, size_t size, int64_t offset) {
+ssize_t bb_pread(int fd, void* buffer, size_t size, int64_t offset) {
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (IsDirectoryFd(fd)) {
+        errno = EISDIR;
+        return -1;
+    }
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (size == 0) return 0;
     const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (file == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    OVERLAPPED at{};
+    at.Offset = DWORD(offset);
+    at.OffsetHigh = DWORD(uint64_t(offset) >> 32);
+    DWORD done = 0;
+    if (!ReadFile(file, buffer, DWORD(size > 0x7fffffff ? 0x7fffffff : size), &done, &at)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_HANDLE_EOF) return 0;
+        SetErrnoFromWin32(error);
+        return -1;
+    }
+    return ssize_t(done);
+}
+
+ssize_t bb_pwrite(int fd, const void* buffer, size_t size, int64_t offset) {
+    if (fd < 0 || IsDirectoryFd(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (size == 0) return 0;
+    const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (file == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
     OVERLAPPED at{};
     at.Offset = DWORD(offset);
     at.OffsetHigh = DWORD(uint64_t(offset) >> 32);

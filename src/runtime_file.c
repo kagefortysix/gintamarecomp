@@ -609,12 +609,14 @@ static void touch_for_write(void *buffer,uint64_t size) {
     }
 }
 /* A page protected again between the touch and the kernel's copy (the GPU side re-arms its write
- * traps): EFAULT with nothing read. Touched again, the read is tried again a few times. */
+ * traps): EFAULT with nothing read. Lifted and touched again, the read is tried again a few times. */
 static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int positional) {
     ssize_t n=-1;
     for (int attempt=0; attempt<8; ++attempt) {
         n=positional ? pread(h,buffer,size,offset) : read(h,buffer,size);
         if (n>=0 || errno!=EFAULT) break;
+        runtime_memory_note_write((uintptr_t)buffer,size);
+        runtime_memory_prepare_cpu_write((uintptr_t)buffer,size);
         touch_for_write(buffer,size);
     }
     return n;
@@ -629,7 +631,12 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     runtime_memory_prepare_cpu_write((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
     ssize_t n=read_retrying(h,buffer,size,0,0);
-    if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
+    if (n<0) {
+        int err=errno;
+        if (err==EFAULT) fprintf(stderr,"Runtime: read(fd %d, %llu) failed with EFAULT after retries\n",fd,(unsigned long long)size);
+        if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,err);
+        return -err;
+    }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -645,7 +652,12 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     runtime_memory_prepare_cpu_write((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
     ssize_t n=read_retrying(h,buffer,size,offset,1);
-    if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
+    if (n<0) {
+        int err=errno;
+        if (err==EFAULT) fprintf(stderr,"Runtime: pread(fd %d, %llu @%lld) failed with EFAULT after retries\n",fd,(unsigned long long)size,(long long)offset);
+        if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,err);
+        return -err;
+    }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -660,11 +672,20 @@ static void touch_for_read(const void *buffer,uint64_t size) {
     for (; p<end; p+=4096)
         (void)*(volatile const unsigned char *)(p<(uintptr_t)buffer ? (uintptr_t)buffer : p);
 }
+static ssize_t write_retrying(int h,const void *buffer,uint64_t size,int64_t offset,int positional) {
+    ssize_t n=-1;
+    for (int attempt=0; attempt<8; ++attempt) {
+        n=positional ? pwrite(h,buffer,size,offset) : write(h,buffer,size);
+        if (n>=0 || errno!=EFAULT) break;
+        touch_for_read(buffer,size);
+    }
+    return n;
+}
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     int h=host_fd_written(fd);
     if (h<0) return -EBADF;
     touch_for_read(buffer,size);
-    ssize_t n=write(h,buffer,size);
+    ssize_t n=write_retrying(h,buffer,size,0,0);
     if (n<0) return -errno;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
@@ -673,7 +694,7 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
     int h=host_fd_written(fd);
     if (h<0) return -EBADF;
     touch_for_read(buffer,size);
-    ssize_t n=pwrite(h,buffer,size,offset);
+    ssize_t n=write_retrying(h,buffer,size,offset,1);
     return n<0 ? -errno : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
