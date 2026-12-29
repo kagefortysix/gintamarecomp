@@ -121,11 +121,75 @@ static _Atomic uint64_t sleep_calls, sleep_total_ns;
 void runtime_sleep_stats(uint64_t *calls, uint64_t *ns) {
     *calls=atomic_exchange(&sleep_calls,0); *ns=atomic_exchange(&sleep_total_ns,0);
 }
+#ifdef _WIN32
+/* winpthreads nanosleep / pthread_cond_timedwait use 15.6 ms system-tick granularity on Windows,
+ * which turns Gintama Rumble's 500 us loader polls and CRIWARE usleep() calls into multi-second
+ * stalls. Share per-thread high-resolution waitable timers across sleep_ns() and ef_wait(). */
+typedef struct EfTls {
+    HANDLE wake_ev;
+    HANDLE timer;
+} EfTls;
+
+static pthread_key_t ef_tls_key;
+static pthread_once_t ef_tls_once = PTHREAD_ONCE_INIT;
+static int ef_tls_ready = 0;
+
+static void ef_tls_destroy(void *p) {
+    EfTls *tls = (EfTls *)p;
+    if (!tls) return;
+    if (tls->wake_ev) CloseHandle(tls->wake_ev);
+    if (tls->timer) CloseHandle(tls->timer);
+    free(tls);
+}
+
+static void ef_tls_init_key(void) {
+    if (pthread_key_create(&ef_tls_key, ef_tls_destroy) == 0) ef_tls_ready = 1;
+}
+
+static EfTls *ef_tls_get(void) {
+    pthread_once(&ef_tls_once, ef_tls_init_key);
+    if (!ef_tls_ready) return NULL;
+    EfTls *tls = (EfTls *)pthread_getspecific(ef_tls_key);
+    if (tls) return tls;
+    tls = (EfTls *)calloc(1, sizeof(*tls));
+    if (!tls) return NULL;
+    tls->wake_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    tls->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!tls->timer) tls->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    if (!tls->wake_ev || pthread_setspecific(ef_tls_key, tls) != 0) {
+        ef_tls_destroy(tls);
+        return NULL;
+    }
+    return tls;
+}
+#endif
+
 static int sleep_ns(uint64_t ns) {
+    if (ns == 0) return 0;
     struct timespec t={.tv_sec=(time_t)(ns/1000000000),.tv_nsec=(long)(ns%1000000000)}, a, b;
     clock_gettime(CLOCK_MONOTONIC,&a);
     int result=0;
-    while (nanosleep(&t,&t)) if (errno!=EINTR) { result=errno; break; }
+    int slept=0;
+#ifdef _WIN32
+    uint64_t hns=(ns/100ull)+((ns%100ull)?1ull:0ull);
+    if (hns>0 && hns<=(uint64_t)INT64_MAX) {
+        EfTls *tls=ef_tls_get();
+        if (tls && tls->timer) {
+            LARGE_INTEGER due;
+            due.QuadPart=-(LONGLONG)hns;
+            if (SetWaitableTimer(tls->timer,&due,0,NULL,NULL,FALSE)) {
+                if (WaitForSingleObject(tls->timer,INFINITE)==WAIT_OBJECT_0) {
+                    slept=1;
+                } else {
+                    CancelWaitableTimer(tls->timer);
+                }
+            }
+        }
+    }
+#endif
+    if (!slept) {
+        while (nanosleep(&t,&t)) if (errno!=EINTR) { result=errno; break; }
+    }
     clock_gettime(CLOCK_MONOTONIC,&b);
     atomic_fetch_add(&sleep_calls,1);
     atomic_fetch_add(&sleep_total_ns,(uint64_t)((b.tv_sec-a.tv_sec)*1000000000+(b.tv_nsec-a.tv_nsec)));
@@ -334,52 +398,11 @@ static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); r
 #define EF_MAGIC UINT32_C(0x45564647)
 
 #ifdef _WIN32
-/* winpthreads pthread_cond_timedwait uses 15.6 ms system-tick granularity on Windows, which
- * turns Gintama Rumble's 500 us loader EventFlag ticks into 30+ seconds of black-screen stalls.
- * Use per-thread high-resolution waitable timers + Win32 events for ~0.5-1 ms accuracy. */
-typedef struct EfTls {
-    HANDLE wake_ev;
-    HANDLE timer;
-} EfTls;
-
 typedef struct EfWaiter {
     HANDLE wake_ev;
     struct EfWaiter *prev;
     struct EfWaiter *next;
 } EfWaiter;
-
-static pthread_key_t ef_tls_key;
-static pthread_once_t ef_tls_once = PTHREAD_ONCE_INIT;
-static int ef_tls_ready = 0;
-
-static void ef_tls_destroy(void *p) {
-    EfTls *tls = (EfTls *)p;
-    if (!tls) return;
-    if (tls->wake_ev) CloseHandle(tls->wake_ev);
-    if (tls->timer) CloseHandle(tls->timer);
-    free(tls);
-}
-
-static void ef_tls_init_key(void) {
-    if (pthread_key_create(&ef_tls_key, ef_tls_destroy) == 0) ef_tls_ready = 1;
-}
-
-static EfTls *ef_tls_get(void) {
-    pthread_once(&ef_tls_once, ef_tls_init_key);
-    if (!ef_tls_ready) return NULL;
-    EfTls *tls = (EfTls *)pthread_getspecific(ef_tls_key);
-    if (tls) return tls;
-    tls = (EfTls *)calloc(1, sizeof(*tls));
-    if (!tls) return NULL;
-    tls->wake_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    tls->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!tls->timer) tls->timer = CreateWaitableTimerW(NULL, TRUE, NULL);
-    if (!tls->wake_ev || pthread_setspecific(ef_tls_key, tls) != 0) {
-        ef_tls_destroy(tls);
-        return NULL;
-    }
-    return tls;
-}
 #endif
 
 typedef struct {

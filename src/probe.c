@@ -629,6 +629,239 @@ static void patch_gintama_resmgr_is_all_loaded(unsigned char *image, const Segme
     }
 }
 
+static void write_code_patch(unsigned char *image, uint64_t at, const unsigned char *bytes, size_t len) {
+    const uint64_t first = at & ~(uint64_t)(page_size - 1);
+    protect(image + first, (size_t)(round_page(at + len) - first), 7);
+    memcpy(image + at, bytes, len);
+}
+
+/* Gintama Rumble (CUSA08201 / CUSA08278 / CUSA08279) has severe CResManager data races
+ * that are masked by slow PS4 HDD I/O but trigger reliably on fast PCs:
+ * 1) LoadRequest locks the wrong mutex (0x9ea938/0x9eeb58, unused everywhere else) instead
+ *    of load_mutex (+0x18: 0x9ea950/0x9eeb70) used by LoadThread.
+ * 2) LoadThread and DecompressThread decrement load_queue_count (+0x18) and
+ *    decompress_queue_count (+0x1c) non-atomically AFTER releasing their mutexes, and
+ *    LoadThread overwrites +0x18 with 0 outside the lock after archive close.
+ * A lost increment drops +0x18 to 0 early (NULL-pointer crash at 0x116699 / 0x119309);
+ * a lost decrement leaves +0x18 stuck at 1 forever (infinite loading after Checking DLC). */
+static void patch_gintama_resmgr_queue_races(unsigned char *image, const Segment *segments, uint64_t ns) {
+    static const unsigned char req_mu_sig[13] = {
+        0x45, 0x85, 0xe4,                         /* testl %r12d, %r12d */
+        0x49, 0x8b, 0x45, 0x00,                   /* movq 0(%r13), %rax */
+        0x48, 0x89, 0x45, 0xd0,                   /* movq %rax, -0x30(%rbp) */
+        0x0f, 0x88,                               /* js rel32 (-> epilogue) */
+    };
+    static const unsigned char req_inc_orig[22] = {
+        0x44, 0x89, 0x24, 0x18,                   /* movl %r12d, (%rax,%rbx) */
+        0x44, 0x89, 0x74, 0x18, 0x04,             /* movl %r14d, 4(%rax,%rbx) */
+        0x44, 0x89, 0x7c, 0x18, 0x08,             /* movl %r15d, 8(%rax,%rbx) */
+        0xc6, 0x44, 0x18, 0x0c, 0x01,             /* movb $1, 0xc(%rax,%rbx) */
+        0xff, 0x41, 0x18,                         /* incl 0x18(%rcx) */
+    };
+    static const unsigned char req_inc_fixed[22] = {
+        0x48, 0x01, 0xd8,                         /* addq %rbx, %rax */
+        0x44, 0x89, 0x20,                         /* movl %r12d, (%rax) */
+        0x44, 0x89, 0x70, 0x04,                   /* movl %r14d, 4(%rax) */
+        0x44, 0x89, 0x78, 0x08,                   /* movl %r15d, 8(%rax) */
+        0xc6, 0x40, 0x0c, 0x01,                   /* movb $1, 0xc(%rax) */
+        0xf0, 0xff, 0x41, 0x18,                   /* lock incl 0x18(%rcx) */
+    };
+    static const unsigned char clear_ef_thunk[7] = {
+        0x48, 0x8b, 0x7f, 0x08,                   /* movq 8(%rdi), %rdi */
+        0x31, 0xf6,                               /* xorl %esi, %esi */
+        0xe9,                                     /* jmp rel32 (sceKernelClearEventFlag) */
+    };
+    static const unsigned char decomp_epilogue[10] = {
+        0x48, 0x83, 0xc4, 0x08,                   /* addq $8, %rsp (clobbers flags) */
+        0x5b, 0x41, 0x5e, 0x41, 0x5f, 0x5d,       /* pop %rbx,%r14,%r15,%rbp */
+    };
+    static const unsigned char decomp_v100_reset[8] = {
+        0x41, 0xc7, 0x47, 0x28, 0xff, 0xff, 0xff, 0xff, /* movl $-1, 0x28(%r15) */
+    };
+    static const unsigned char decomp_dec_pfx[6] = { 0xc6, 0x44, 0xd8, 0x04, 0x00, 0xe8 };
+    static const unsigned char load_dec_pfx[6] = { 0xc6, 0x44, 0x88, 0x0c, 0x00, 0xe8 };
+    static const unsigned char decl_r12_18[5] = { 0x41, 0xff, 0x4c, 0x24, 0x18 };
+    static const unsigned char site2_tail[47] = {
+        0x41, 0xc7, 0x44, 0x24, 0x24, 0xff, 0xff, 0xff, 0xff, /* movl $-1, 0x24(%r12) */
+        0x49, 0xc7, 0x44, 0x24, 0x68, 0x00, 0x00, 0x00, 0x00, /* movq $0, 0x68(%r12) */
+        0x75, 0x1b,                                           /* jne +0x1b */
+        0x41, 0xc7, 0x44, 0x24, 0x18, 0x00, 0x00, 0x00, 0x00, /* movl $0, 0x18(%r12) */
+        0x41, 0xc7, 0x44, 0x24, 0x78, 0xff, 0xff, 0xff, 0xff, /* movl $-1, 0x78(%r12) */
+        0x41, 0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00, /* movl $0, 0x30(%r12) */
+    };
+    static const unsigned char site3_tail[38] = {
+        0x41, 0xc7, 0x44, 0x24, 0x24, 0xff, 0xff, 0xff, 0xff, /* movl $-1, 0x24(%r12) */
+        0x49, 0xc7, 0x44, 0x24, 0x68, 0x00, 0x00, 0x00, 0x00, /* movq $0, 0x68(%r12) */
+        0x75, 0x12,                                           /* jne +0x12 */
+        0x41, 0xc7, 0x44, 0x24, 0x18, 0x01, 0x00, 0x00, 0x00, /* movl $1, 0x18(%r12) */
+        0x41, 0xc7, 0x44, 0x24, 0x2c, 0x02, 0x00, 0x00, 0x00, /* movl $2, 0x2c(%r12) */
+    };
+    static const unsigned char site3_close_zero[13] = {
+        0x85, 0xc0,                                           /* testl %eax, %eax */
+        0x74, 0x1b,                                           /* je +0x1b */
+        0x41, 0xc7, 0x44, 0x24, 0x18, 0x00, 0x00, 0x00, 0x00, /* movl $0, 0x18(%r12) */
+    };
+    static const unsigned char lock_decl_r12_18_pad[9] = {
+        0xf0, 0x41, 0xff, 0x4c, 0x24, 0x18, 0x90, 0x90, 0x90, /* lock decl 0x18(%r12); nop x3 */
+    };
+
+    int patched_req_mu = 0, patched_decomp_mu = 0, patched_inc = 0, patched_decomp = 0, patched_load = 0;
+    for (uint64_t i = 0; i < ns; ++i) {
+        if (!(segments[i].flags & 1) || segments[i].size < 128) continue;
+        unsigned char *seg = image + segments[i].address;
+        const uint64_t seg_sz = segments[i].size;
+
+        for (uint64_t off = 0; off + 29 <= seg_sz; ++off) {
+            /* 1) LoadRequest wrong mutex -> load_mutex (+0x18) */
+            if (!patched_req_mu && seg[off] == req_mu_sig[0] &&
+                memcmp(seg + off, req_mu_sig, sizeof(req_mu_sig)) == 0 &&
+                seg[off + 17] == 0x48 && seg[off + 18] == 0x8d && seg[off + 19] == 0x3d &&
+                seg[off + 24] == 0xe8) {
+                int32_t js_rel = 0, lock_disp = 0, unlock_disp = 0;
+                memcpy(&js_rel, seg + off + 13, 4);
+                int64_t epi = (int64_t)off + 17 + js_rel;
+                if (epi >= 12 && (uint64_t)epi <= seg_sz) {
+                    uint64_t ulea = (uint64_t)(epi - 12);
+                    if (seg[ulea] == 0x48 && seg[ulea + 1] == 0x8d && seg[ulea + 2] == 0x3d &&
+                        seg[ulea + 7] == 0xe8) {
+                        memcpy(&lock_disp, seg + off + 20, 4);
+                        memcpy(&unlock_disp, seg + ulea + 3, 4);
+                        if ((int64_t)(off + 24) + lock_disp == (int64_t)(ulea + 7) + unlock_disp &&
+                            lock_disp <= INT32_MAX - 0x18 && unlock_disp <= INT32_MAX - 0x18) {
+                            int32_t new_lock = lock_disp + 0x18;
+                            int32_t new_unlock = unlock_disp + 0x18;
+                            write_code_patch(image, segments[i].address + off + 20,
+                                             (const unsigned char *)&new_lock, 4);
+                            write_code_patch(image, segments[i].address + ulea + 3,
+                                             (const unsigned char *)&new_unlock, 4);
+                            patched_req_mu = 1;
+                        }
+                    }
+                }
+            }
+
+            /* 2) LoadRequest slot write + lock incl 0x18(%rcx).
+             *    Verify the immediate call targets the non-variadic ClearEventFlag thunk
+             *    (mov 8(%rdi),%rdi; xor %esi,%esi; jmp ...), proving %rax is dead at off+22
+             *    and overwritten by the syscall return value before any subsequent use. */
+            if (!patched_inc && off + 39 <= seg_sz && seg[off] == req_inc_orig[0] &&
+                memcmp(seg + off, req_inc_orig, sizeof(req_inc_orig)) == 0 &&
+                seg[off + 22] == 0xe8 &&
+                seg[off + 27] == 0x48 && seg[off + 28] == 0x8d && seg[off + 29] == 0x3d &&
+                seg[off + 34] == 0xe8) {
+                int32_t c1_rel = 0;
+                memcpy(&c1_rel, seg + off + 23, 4);
+                int64_t c1_tgt = (int64_t)off + 27 + c1_rel;
+                if (c1_tgt >= 0 && (uint64_t)c1_tgt + sizeof(clear_ef_thunk) <= seg_sz &&
+                    memcmp(seg + c1_tgt, clear_ef_thunk, sizeof(clear_ef_thunk)) == 0) {
+                    write_code_patch(image, segments[i].address + off,
+                                     req_inc_fixed, sizeof(req_inc_fixed));
+                    patched_inc = 1;
+                }
+            }
+
+            /* 3) DecompressThread: swap unlock + decl 0x1c(%r14/%r15), and on v01.00
+             *    also redirect the wrong consumer mutex (0x9ea980) to decomp_mutex (-0x18: 0x9ea968).
+             *    (v01.06 already holds 0x9eeb88 in the outer DecompressThread loop.)
+             *    Verify the immediate continuation is the epilogue (addq $8,%rsp; pop...; ret),
+             *    proving flags from decl are never consumed across the unlock call. */
+            if (!patched_decomp && seg[off] == decomp_dec_pfx[0] &&
+                memcmp(seg + off, decomp_dec_pfx, sizeof(decomp_dec_pfx)) == 0 &&
+                seg[off + 10] == 0x41 && seg[off + 11] == 0xff &&
+                (seg[off + 12] == 0x4e || seg[off + 12] == 0x4f) && seg[off + 13] == 0x1c) {
+                unsigned char modrm = seg[off + 12];
+                int epilogue_ok = 0;
+                if (modrm == 0x4f && off + 33 <= seg_sz &&
+                    memcmp(seg + off + 14, decomp_v100_reset, sizeof(decomp_v100_reset)) == 0 &&
+                    memcmp(seg + off + 22, decomp_epilogue, sizeof(decomp_epilogue)) == 0 &&
+                    seg[off + 32] == 0xc3) {
+                    epilogue_ok = 1;
+                } else if (modrm == 0x4e && off + 25 <= seg_sz &&
+                           memcmp(seg + off + 14, decomp_epilogue, sizeof(decomp_epilogue)) == 0 &&
+                           seg[off + 24] == 0xc3) {
+                    epilogue_ok = 1;
+                }
+                int32_t call_rel = 0;
+                memcpy(&call_rel, seg + off + 6, 4);
+                if (epilogue_ok && call_rel >= INT32_MIN + 4) {
+                    int32_t new_rel = call_rel - 4;
+                    unsigned char fixed[9] = {
+                        0x41, 0xff, modrm, 0x1c,
+                        0xe8, 0, 0, 0, 0,
+                    };
+                    memcpy(fixed + 5, &new_rel, 4);
+                    write_code_patch(image, segments[i].address + off + 5, fixed, sizeof(fixed));
+                    if (modrm == 0x4f && off >= 33 &&
+                        seg[off - 33] == 0x4c && seg[off - 32] == 0x8d && seg[off - 31] == 0x35) {
+                        int32_t mu_disp = 0;
+                        memcpy(&mu_disp, seg + off - 30, 4);
+                        if (mu_disp >= INT32_MIN + 0x18) {
+                            int32_t new_mu = mu_disp - 0x18;
+                            write_code_patch(image, segments[i].address + off - 30,
+                                             (const unsigned char *)&new_mu, 4);
+                            patched_decomp_mu = 1;
+                        }
+                    }
+                    patched_decomp = 1;
+                }
+            }
+
+            /* 4) LoadThread: move decl 0x18(%r12) inside load_mutex & fix movl $0 clobbers */
+            if (seg[off] == load_dec_pfx[0] &&
+                memcmp(seg + off, load_dec_pfx, sizeof(load_dec_pfx)) == 0 &&
+                memcmp(seg + off + 10, decl_r12_18, sizeof(decl_r12_18)) == 0) {
+                unsigned char *p = seg + off + 5;
+                int32_t call_rel = 0;
+                memcpy(&call_rel, p + 1, 4);
+
+                if (off + 5 + 57 <= seg_sz && call_rel >= INT32_MIN + 43 &&
+                    memcmp(p + 10, site2_tail, sizeof(site2_tail)) == 0) {
+                    /* Site #2: move decl+reset inside load_mutex and remove redundant movl $0, 0x18 */
+                    unsigned char fixed[57];
+                    memcpy(fixed, decl_r12_18, 5);
+                    memcpy(fixed + 5, p + 10, 18);  /* movl $-1, 0x24; movq $0, 0x68 */
+                    fixed[23] = 0x75; fixed[24] = 0x12; /* jne +0x12 (-> call unlock) */
+                    memcpy(fixed + 25, p + 39, 18); /* movl $-1, 0x78; movl $0, 0x30 */
+                    int32_t new_rel = call_rel - 43;
+                    fixed[43] = 0xe8;
+                    memcpy(fixed + 44, &new_rel, 4);
+                    memset(fixed + 48, 0x90, 9);
+                    write_code_patch(image, segments[i].address + off + 5, fixed, sizeof(fixed));
+                    patched_load++;
+                } else if (off + 5 + 89 <= seg_sz && call_rel >= INT32_MIN + 43 &&
+                           memcmp(p + 10, site3_tail, sizeof(site3_tail)) == 0 &&
+                           memcmp(p + 76, site3_close_zero, sizeof(site3_close_zero)) == 0) {
+                    /* Site #3: move decl+temp-1 inside load_mutex; atomic lock decl after close_archive */
+                    unsigned char fixed[48];
+                    memcpy(fixed, decl_r12_18, 5);
+                    memcpy(fixed + 5, p + 10, 38);  /* movl $-1,0x24; movq $0,0x68; jne +0x12; movl $1,0x18; movl $2,0x2c */
+                    int32_t new_rel = call_rel - 43;
+                    fixed[43] = 0xe8;
+                    memcpy(fixed + 44, &new_rel, 4);
+                    write_code_patch(image, segments[i].address + off + 5, fixed, sizeof(fixed));
+                    write_code_patch(image, segments[i].address + off + 5 + 80,
+                                     lock_decl_r12_18_pad, sizeof(lock_decl_r12_18_pad));
+                    patched_load++;
+                } else if (off + 5 + 15 <= seg_sz && call_rel >= INT32_MIN + 5 &&
+                           p[10] == 0x31 && p[11] == 0xff && p[12] == 0x83 && p[13] == 0xfb && p[14] == 0x01) {
+                    /* Site #1: swap unlock + decl 0x18(%r12) */
+                    unsigned char fixed[10];
+                    memcpy(fixed, decl_r12_18, 5);
+                    int32_t new_rel = call_rel - 5;
+                    fixed[5] = 0xe8;
+                    memcpy(fixed + 6, &new_rel, 4);
+                    write_code_patch(image, segments[i].address + off + 5, fixed, sizeof(fixed));
+                    patched_load++;
+                }
+            }
+        }
+    }
+    if (patched_req_mu || patched_decomp_mu || patched_inc || patched_decomp || patched_load) {
+        printf("Runtime: patched Gintama CResManager queue races (req_mu=%d, decomp_mu=%d, inc=%d, decomp=%d, load=%d)\n",
+               patched_req_mu, patched_decomp_mu, patched_inc, patched_decomp, patched_load);
+    }
+}
+
 static void get_exe_dir(char *out, size_t sz) {
     out[0] = 0;
 #ifdef _WIN32
@@ -967,6 +1200,7 @@ int main(int argc, char **argv) {
     if (!cpu_only) bbgpu_patch_image(image, size);
     patch_gintama_async_open_null_slot(image, segments, ns);
     patch_gintama_resmgr_is_all_loaded(image, segments, ns);
+    patch_gintama_resmgr_queue_races(image, segments, ns);
 #ifdef _WIN32
     patch_guest_tls(segments, ns);
 #endif
