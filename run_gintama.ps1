@@ -46,11 +46,13 @@ if ($Play) {
     $argsList = @("--launcher", "--app0", $GameDir, "--user", $UserDir)
 }
 
+# Note: avoid PowerShell 5.1's Start-Process -RedirectStandardOutput here; it proxies unbuffered
+# stdout (_IONBF in src/probe.c) at ~10 ms/line (~76x slower), stalling boot for ~45s.
+# Use Save Log in Launcher -> System (or BB_SAVE_LOG=1) for native file logging instead.
 $proc = Start-Process -FilePath $Exe `
     -ArgumentList $argsList `
     -WorkingDirectory $Root `
-    -RedirectStandardOutput (Join-Path $OutDir "live.stdout.txt") `
-    -RedirectStandardError (Join-Path $OutDir "live.stderr.txt") `
+    -NoNewWindow `
     -PassThru
 
 Write-Host "Gintama Rumble running (PID $($proc.Id)) - close the window to exit."
