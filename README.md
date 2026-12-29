@@ -25,7 +25,7 @@ Built on top of **[bbport](https://github.com/deadinside28/bloodborne_pc)**, tar
 
 ### Game Versions
 
-All three Title IDs have been **tested on Windows x64** across boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompts, FSR 3.1 upscaling, aspect ratio / FOV, live VSync & blur toggles, per-Title-ID cheats, and the in-game overlay:
+All three Title IDs have been **tested on Windows x64** across boot, menus, 3D battle gameplay, audio, saves, trophies, live button prompts, FSR 3.1 upscaling, aspect ratio / FOV, live VSync & blur toggles, per-Title-ID mods & cheats, built-in fPKG installation, and the in-game overlay:
 
 | Title ID | Region | Status | Notes |
 |---|---|---|---|
@@ -53,13 +53,17 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
   * Windowed / Borderless Fullscreen with automatic display work-area clamping.
 * **Pre-Launch UI (`SDL3 + Dear ImGui`) & Synced In-Game Overlay:**
   * Opens automatically when running `gintama.exe` / `gintama` (skip directly to gameplay with `--play`).
-  * **Launcher Tabs:** **Home** (live `param.sfo` & dump artwork), **Display** (detected GPU strip, resolution `720p`–`4K`, aspect ratio, FOV, VSync, FPS cap, upscaling & blur toggles), **Controls** (24-input remapping, **Gintama Musou** & **Mouse + WASD** presets, SDL3 gamepad & deadzone), **Saves** (atomic backup/restore/import), **Trophies** (all 50 Gintama Rumble trophies with icons extracted from `trophy00.trp` + optional `TROP.XML` import), **Cheats** (per-Title-ID cheat toggles & GoldHEN `.shn`/`.json` import), **System** (folder pickers, audio, **Open Logs Folder**, **Copy System Info**, & advanced flags), and **About** (built-in GitHub **Check for Updates** & **Join Discord**).
+  * **Launcher Tabs:** **Home** (live `param.sfo`, dump artwork & quick **Install PKG**), **Display** (detected GPU strip, resolution `720p`–`4K`, aspect ratio, FOV, VSync, FPS cap, upscaling & blur toggles), **Controls** (24-input remapping, **Gintama Musou** & **Mouse + WASD** presets, SDL3 gamepad & deadzone), **Saves** (atomic backup/restore/import), **Trophies** (all 50 Gintama Rumble trophies with icons extracted from `trophy00.trp` + optional `TROP.XML` import), **Cheats** (per-Title-ID cheat toggles & GoldHEN `.shn`/`.json` import), **Mods** (per-Title-ID virtual loose-file mod manager, priority ordering & built-in **Skip Intro Logos**), **System** (folder pickers, **Install PKG...** zero-passcode PS4 fPKG installer, audio, **Open Logs Folder**, **Copy System Info**, & advanced flags), and **About** (built-in GitHub **Check for Updates** & **Join Discord**).
   * **In-Game Overlay:** Press **`Insert`** (Keyboard), **hold `Select` (~0.8s)**, or press **Home / Guide** (Gamepad) to tweak graphics, FOV, VSync, FPS cap, blur toggles, prompts, and cheats live — 2-way synced with `gintama.ini` and per-Title-ID cheat state.
+* **Built-in PS4 fPKG Installer (`Install PKG...`):**
+  * Extracts and installs zero-passcode PS4 Base Game (`gd`) and Update Patch (`gp`) `.pkg` files directly from the Pre-Launch UI (zero Sony keys) with atomic staging, rollback protection, and automatic runtime re-preparation on in-place updates.
+* **Per-Title-ID Virtual Mod Manager (`CUSA08201` / `CUSA08278` / `CUSA08279`):**
+  * Virtual loose-file overrides in `<user_dir>/mods/<TITLE_ID>/` with priority ordering (`mods.ini`), atomic folder import, built-in **Skip Intro Logos** mod, and automatic loading of GoldHEN `.json`/`.shn` patches bundled inside active mod folders.
 * **Per-Title-ID Live Cheat Engine (`CUSA08201` / `CUSA08278` / `CUSA08279`):**
   * Includes 11 built-in AOB-verified cheats (Infinite Health, Special/Awakening gauges, Pachi, CP, Combo, Kills) using isolated code-cave slots so all cheats work simultaneously across `v01.00` and `v01.06`.
   * Supports importing custom GoldHEN `.shn` and `.json` cheat files per Title ID in `<user_dir>/cheats/`, with thread-safe live toggling from the overlay.
 * **Live Button Prompt Replacement:**
-  * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) to switch in-game icons between **Auto**, **PlayStation**, **Xbox**, and **Keyboard & Mouse**.
+  * Dynamically locates Gintama Rumble's Tamsoft font atlases (`system/fontnew/<lang>/fontBinary_ps4_*.bin` & `fontImage_ps4_*.gnf`) across both `/app0/` and active mod folders to switch in-game icons between **Auto**, **PlayStation**, **Xbox**, and **Keyboard & Mouse** — including with language translation mods.
 * **Runtime Extensions & Audio:**
   * Persistent worker pool for `libSceUlt` (`src/runtime_ult.c`), PS4 `EventFlag` & Neo/ASAN queries (`src/runtime_kernel.c`), `libSceNgs2` + 7.1→2.0 stereo downmix & balanced pad speaker audio (`src/runtime_ngs2.c`, `src/runtime_audio.c`), and offline PSN/trophy/dialog stubs (`src/runtime_gintama_stubs.c`).
 
@@ -71,7 +75,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 * **CPU:** 64-bit x86-64 processor supporting **AVX, BMI1, MOVBE, LZCNT, POPCNT, and SSE4.2** (Intel 4th Gen Haswell / 2013+ or AMD Ryzen / Jaguar+).
 * **GPU:** **Vulkan 1.3+** capable GPU with up-to-date drivers (AMD / NVIDIA / Intel).
 * **RAM:** 8 GB minimum (16 GB recommended).
-* **Game Files:** Decrypted PS4 dump of *Gintama Rumble* (`CUSA08201`, `CUSA08278`, or `CUSA08279`).
+* **Game Files:** Decrypted PS4 dump or zero-passcode fPKG of *Gintama Rumble* (`CUSA08201`, `CUSA08278`, or `CUSA08279`).
 
 ---
 
@@ -79,7 +83,7 @@ All three Title IDs have been **tested on Windows x64** across boot, menus, 3D b
 
 1. Download the latest release from **[GitHub Releases](https://github.com/kagefortysix/gintamarecomp/releases/latest)** (`gintamarecomp-win64-*.zip` for Windows or `gintamarecomp-linux-x64-*.tar.gz` for Linux) and extract it.
 2. Run `gintama.exe` (Windows) or `./run_gintama.sh` (Linux) to open the Pre-Launch UI.
-3. Open the **System** tab, select your decrypted Gintama Rumble dump folder (containing `eboot.bin`), then click **PLAY**.
+3. Open the **System** tab to select your decrypted Gintama Rumble dump folder (containing `eboot.bin`), or click **Install PKG** on **Home** / **System** to install a zero-passcode Base Game or Update `.pkg` directly, then click **PLAY**.
 
 ---
 
@@ -121,12 +125,12 @@ powershell -ExecutionPolicy Bypass -File .\run_gintama.ps1 -Play -GameDir "D:\ps
 Package a portable Windows ZIP locally:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.2.1"
+powershell -ExecutionPolicy Bypass -File .\tools\package_release.ps1 -Version "v0.3.0"
 ```
 
 ### Linux x64
 
-Prerequisites: `gcc-14`/`clang`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `robin-map-dev`, `xxhash`, `libvulkan-memory-allocator-dev`, `x11`, `python3` (or `nix-shell shell.nix`).
+Prerequisites: `gcc-14`/`clang`, `cmake`, `ninja`, `pkg-config`, `glslang`, `vulkan`, `sdl3`, `ffmpeg`, `fmt`, `boost`, `zydis`, `robin-map-dev`, `xxhash`, `libssl-dev`, `libvulkan-memory-allocator-dev`, `x11`, `python3` (or `nix-shell shell.nix`).
 
 ```bash
 bash build.sh
