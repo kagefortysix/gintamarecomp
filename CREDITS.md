@@ -39,12 +39,12 @@
 | **fmt** | https://github.com/fmtlib/fmt | MIT | String formatting. |
 | **xxHash** | https://github.com/Cyan4973/xxHash | BSD-2-Clause | Fast hashing for shader, texture, and resource caches. |
 | **tsl::robin_map** | https://github.com/Tessil/robin-map | MIT | Hash maps in the GPU translation layer. |
-| **miniz** | https://github.com/richgel999/miniz | MIT | Compression/decompression utilities. |
+| **miniz** | https://github.com/richgel999/miniz | MIT | Compression/decompression utilities (including PFSC decompression in the built-in fPKG installer). |
 | **half** | https://half.sourceforge.net/ | MIT | IEEE 754 half-precision floating-point library (`gpu/third_party/half`). |
 | **cpp-httplib** | https://github.com/yhirose/cpp-httplib | MIT | Embedded HTTP client library (`gpu/third_party/httplib`). |
 | **wepoll** | https://github.com/piscisaureus/wepoll | BSD-2-Clause | Windows `epoll` compatibility layer (`gpu/bbnet20/third_party/wepoll`). |
 | **Boost** | https://www.boost.org/ | BSL-1.0 | C++ utility headers (`gpu/`). |
-| **OpenSSL** | https://www.openssl.org/ | Apache-2.0 | Cryptographic primitives (including optional user-key TRP decryption). |
+| **OpenSSL** | https://www.openssl.org/ | Apache-2.0 | Cryptographic primitives (zero-passcode fPKG AES-128-XTS decryption and optional user-key TRP decryption). |
 | **Python (Embeddable)** | https://www.python.org/ | PSF-2.0 | Bundled Windows embeddable Python runtime (`python/`) used for first-launch dump preparation (`scripts/prepare.py`). |
 
 ---
