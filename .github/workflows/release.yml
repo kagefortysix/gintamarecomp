@@ -13,6 +13,11 @@ on:
         required: false
         default: true
         type: boolean
+      draft:
+        description: "Create as Draft Release (test before publishing publicly)"
+        required: false
+        default: true
+        type: boolean
       build_linux:
         description: "Also build Linux x64 portable archive"
         required: false
@@ -227,14 +232,29 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          DRAFT: ${{ inputs.draft }}
+          TARGET: ${{ github.sha }}
         run: |
-          TAG="${{ inputs.version }}"
-          REPO="${{ github.repository }}"
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          set -euo pipefail
+          IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          elif [ "$IS_DRAFT" = "false" ]; then
+            if [ "$DRAFT" = "true" ]; then
+              echo "::error::Release $TAG is already published; refusing to overwrite while draft=true. Delete $TAG first, bump the version, or re-run with draft=false."
+              exit 1
+            fi
             gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
           else
-            gh release create "$TAG" release-assets/* \
-              --repo "$REPO" \
-              --title "Gintama Rumble Recomp $TAG" \
-              --notes "Portable Windows x64 and Linux x64 builds for Gintama Rumble (CUSA08201 / CUSA08278 / CUSA08279). Requires your own decrypted PS4 game dump."
+            ARGS=(release create "$TAG" release-assets/*
+              --repo "$REPO"
+              --target "$TARGET"
+              --title "Gintama Rumble Recomp $TAG"
+              --notes "Portable Windows x64 and Linux x64 builds for Gintama Rumble (CUSA08201 / CUSA08278 / CUSA08279). Requires your own decrypted PS4 game dump.")
+            if [ "$DRAFT" = "true" ]; then
+              ARGS+=(--draft)
+            fi
+            gh "${ARGS[@]}"
           fi
