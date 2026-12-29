@@ -9,10 +9,11 @@
 static uintptr_t low_next=LOW_MIN;
 /* The guest's address range, reserved before anything else can land there (Windows: one
  * placeholder the game's mappings replace in; Linux needs nothing). */
-void runtime_memory_reserve(void) {
+int runtime_memory_reserve(void) {
 #ifdef _WIN32
-    if (bb_reserve_arena(USER_MIN,USER_MAX)) exit(21);
+    if (bb_reserve_arena(USER_MIN,USER_MAX)) return -1;
 #endif
+    return 0;
 }
 /* bbport: what is mapped in the low region and with which protection (the image's segments, stacks,
  * trampolines), for runtime_memory_low_info: the online module reads the game's static pointers

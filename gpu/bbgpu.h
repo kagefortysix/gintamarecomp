@@ -18,6 +18,8 @@ typedef struct {
 } BbGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
+/* Redirects stdout/stderr to <user_dir>/log/gintama.log when BB_SAVE_LOG=1 (idempotent). */
+void bbgpu_enable_file_log(const char *user_dir);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int bbgpu_init(const BbGpuConfig *config);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */

@@ -26,8 +26,10 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
@@ -46,9 +48,82 @@ static LinkedModule modules[16];
 static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
+static char g_log_user_dir[1024] = "user";
+static char g_log_dir[1040] = "user/log";
+static char g_crash_log_path[1056] = "user/log/crash.log";
+#ifdef _WIN32
+static int g_show_gui_errors = 0;
+#endif
 int vulkan_smoke(void);
 
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+static void set_log_user_dir(const char *dir) {
+    const char *base = (dir && dir[0]) ? dir : "user";
+    size_t len = strlen(base);
+    while (len > 1 && (base[len - 1] == '/' || base[len - 1] == '\\')) --len;
+    if (len >= sizeof(g_log_user_dir)) len = sizeof(g_log_user_dir) - 1;
+    memcpy(g_log_user_dir, base, len);
+    g_log_user_dir[len] = '\0';
+    snprintf(g_log_dir, sizeof(g_log_dir), "%s/log", g_log_user_dir);
+    snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s/crash.log", g_log_dir);
+}
+
+static void ensure_log_dir(void) {
+    char buf[sizeof(g_log_dir)];
+    snprintf(buf, sizeof(buf), "%s", g_log_dir);
+    for (char *p = buf + 1; *p; ++p) {
+        if (*p == '/' || *p == '\\') {
+#ifdef _WIN32
+            if (p == buf + 2 && buf[1] == ':') continue;
+#endif
+            char saved = *p;
+            *p = '\0';
+            mkdir(buf, 0755);
+            *p = saved;
+        }
+    }
+    mkdir(buf, 0755);
+}
+
+static int write_crash_log_line(const char *message) {
+    ensure_log_dir();
+    FILE *cf = fopen(g_crash_log_path, "w");
+    if (!cf) return 0;
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    if (localtime_r(&now, &tm_buf)) {
+        char ts[64];
+        if (strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf)) {
+            fprintf(cf, "[%s] ", ts);
+        }
+    }
+    fprintf(cf, "ERROR: %s\n", message);
+    const int had_err = ferror(cf);
+    return (fclose(cf) == 0 && !had_err) ? 1 : 0;
+}
+
+static void fail(const char *message) {
+    fprintf(stderr, "ERROR: %s\n", message);
+    fflush(stderr);
+    const int saved = write_crash_log_line(message);
+#ifdef _WIN32
+    if (g_show_gui_errors) {
+        char popup[1600];
+        if (saved) {
+            snprintf(popup, sizeof(popup),
+                     "Gintama Rumble failed to start:\n\n%s\n\nDetails saved to:\n%s",
+                     message, g_crash_log_path);
+        } else {
+            snprintf(popup, sizeof(popup),
+                     "Gintama Rumble failed to start:\n\n%s\n\n(Could not save details to:\n%s)",
+                     message, g_crash_log_path);
+        }
+        MessageBoxA(NULL, popup, "Gintama Rumble - Error", MB_OK | MB_ICONERROR);
+    }
+#else
+    (void)saved;
+#endif
+    exit(1);
+}
 
 /* The BB_* variables set (gpu/shim/bb_env_vars.def, docs/ENVIRONMENT.md), and any BB_* name the
  * port does not read: a typo leaves a setting off without a word. The internal ones (run.py and the
@@ -125,11 +200,13 @@ static void check_cpu(void) {
         strcat(missing, features[i].name);
     }
     if (!missing[0]) return;
-    fprintf(stderr,
-            "ERROR: this CPU lacks %s. Bloodborne's code was compiled for the PS4's CPU and uses "
-            "these instructions directly: it needs an Intel Haswell (4th generation Core, 2013) or "
-            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
-    exit(1);
+    char msg[512];
+    snprintf(msg, sizeof(msg),
+             "This CPU lacks %s. PS4 game code uses these instructions directly: "
+             "it needs an Intel Haswell (4th generation Core, 2013) or newer, or an AMD Ryzen. "
+             "Enable 'Skip CPU Feature Check' (BB_SKIP_CPU_CHECK=1) to try starting anyway.",
+             missing);
+    fail(msg);
 }
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
@@ -220,6 +297,15 @@ static void patch_guest_tls(const Segment *segments, uint64_t ns) {
     printf("Runtime: %" PRIu64 " guest thread pointer loads read TEB TLS slot %d\n",patched,bb_guest_tls_slot());
 }
 #endif
+static void fault_emit(int crash_fd, const char *buf, size_t len) {
+    ssize_t w = write(2, buf, len);
+    (void)w;
+    if (crash_fd >= 0) {
+        w = write(crash_fd, buf, len);
+        (void)w;
+    }
+}
+
 static void fault(int sig, siginfo_t *info, void *context) {
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
@@ -234,6 +320,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
         siglongjmp(*recover, 1);
     }
     /* The process is terminating: dladdr/snprintf are acceptable here. */
+    ensure_log_dir();
+    int crash_fd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     ucontext_t *uc = context;
     uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
     char line[512];
@@ -246,20 +334,20 @@ static void fault(int sig, siginfo_t *info, void *context) {
                  (unsigned long)(rip - (uintptr_t)where.dli_fbase), where.dli_sname ? where.dli_sname : "?", info->si_addr);
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
-    { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    fault_emit(crash_fd, line, strlen(line));
 #ifdef _WIN32
     {
         char mem[256];
         bb_win32_describe_address(info->si_addr, mem, sizeof(mem));
         char out[320];
         const int n = snprintf(out, sizeof(out), "  the address: %s\n", mem);
-        ssize_t written_=write(2, out, (size_t)n); (void)written_;
+        if (n > 0) fault_emit(crash_fd, out, (size_t)n < sizeof(out) ? (size_t)n : sizeof(out) - 1);
         const greg_t *g = uc->uc_mcontext.gregs;
         const int m = snprintf(out, sizeof(out), "  rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx r8 %llx r9 %llx\n",
                                (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RBX], (unsigned long long)g[REG_RCX],
                                (unsigned long long)g[REG_RDX], (unsigned long long)g[REG_RSI], (unsigned long long)g[REG_RDI],
                                (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9]);
-        written_=write(2, out, (size_t)m); (void)written_;
+        if (m > 0) fault_emit(crash_fd, out, (size_t)m < sizeof(out) ? (size_t)m : sizeof(out) - 1);
     }
 #endif
     /* A guest fault: its thread and the game's call chain (return addresses along rbp, read with
@@ -279,7 +367,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
             rbp = frame[0];
         }
         snprintf(line + at, sizeof(line) - at, "\n");
-        { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+        fault_emit(crash_fd, line, strlen(line));
     }
     { void runtime_re_watch_report(void); runtime_re_watch_report(); }
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
@@ -289,19 +377,19 @@ static void fault(int sig, siginfo_t *info, void *context) {
         char thread[32] = "?";
         pthread_getname_np(pthread_self(), thread, sizeof(thread));
         snprintf(line, sizeof(line), "  thread %s; mapping of RIP: ", thread);
-        { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+        fault_emit(crash_fd, line, strlen(line));
         FILE *maps = fopen("/proc/self/maps", "r");
         int found = 0;
         while (maps && fgets(line, sizeof(line), maps)) {
             unsigned long from, to;
             if (sscanf(line, "%lx-%lx", &from, &to) == 2 && rip >= from && rip < to) {
-                ssize_t written_=write(2, line, strlen(line)); (void)written_;
+                fault_emit(crash_fd, line, strlen(line));
                 found = 1;
                 break;
             }
         }
         if (maps) fclose(maps);
-        if (!found) { ssize_t written_=write(2, "none\n", 5); (void)written_; }
+        if (!found) fault_emit(crash_fd, "none\n", 5);
     }
     /* Host call chain (frames with unwind info; guest frames end it). */
     void *frames[32];
@@ -312,8 +400,9 @@ static void fault(int sig, siginfo_t *info, void *context) {
                      (unsigned long)((uintptr_t)frames[i] - (uintptr_t)where.dli_fbase), where.dli_sname ? where.dli_sname : "?");
         else
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
-        ssize_t written_=write(2, line, strlen(line)); (void)written_;
+        fault_emit(crash_fd, line, strlen(line));
     }
+    if (crash_fd >= 0) close(crash_fd);
     _exit(128 + sig);
 }
 static uintptr_t exe_base;
@@ -971,10 +1060,34 @@ int main(int argc, char **argv) {
     static GintamaLaunchConfig lcfg;
     memset(&lcfg, 0, sizeof(lcfg));
     init_launch_paths(&lcfg, app0, user_dir);
+    set_log_user_dir(lcfg.user_dir);
     lcfg.win_width = 1280;
     lcfg.win_height = 720;
 
-    if (force_launcher || (!boot_path && !skip_launcher)) {
+    const int use_launcher = force_launcher || (!boot_path && !skip_launcher);
+#ifdef _WIN32
+    {
+        /* Show error dialog on fatal exit only for interactive GUI launches (not piped/redirected). */
+        int piped = 0;
+        const int out_fd = _fileno(stdout);
+        if (out_fd >= 0) {
+            const intptr_t h = _get_osfhandle(out_fd);
+            const DWORD ft = h != -1 ? GetFileType((HANDLE)h) : FILE_TYPE_UNKNOWN;
+            if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK) piped = 1;
+        }
+        g_show_gui_errors = use_launcher && !piped;
+    }
+    /* Reserve the 40-bit guest virtual address arena BEFORE the SDL3/Vulkan launcher UI loads
+     * GPU drivers or overlays (e.g. NVIDIA / RTSS) that can otherwise occupy pages inside
+     * 0x1000000000-0xfc00000000 and make VirtualAlloc2 fail on PLAY. (Shader cache rebuilds on
+     * Windows run in a separate --rebuild-shader-cache child process.) */
+    if (runtime_memory_reserve() != 0) {
+        fail("Cannot reserve guest address range (0x1000000000-0xfc00000000). "
+             "Close overlays (MSI Afterburner, RivaTuner, NVIDIA/Discord overlay) or reboot and try again.");
+    }
+#endif
+
+    if (use_launcher) {
         if (!gintama_launcher_run(&lcfg)) return 0;
         boot_path = lcfg.boot_file;
         content_profile = lcfg.content_file;
@@ -989,12 +1102,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s [boot.bin] [--launcher | --play] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
+    set_log_user_dir(user_dir ? user_dir : lcfg.user_dir);
+    /* Start file logging early (when BB_SAVE_LOG=1) so pre-Vulkan checks and failures are captured. */
+    bbgpu_enable_file_log(g_log_user_dir);
     print_environment();
     check_cpu();
     /* Before the guest's memory exists: the recorded shader inputs are mapped back at their
      * addresses to translate them again for this build (render/shader_rebuild.h). */
     bbgpu_rebuild_shader_caches();
-    runtime_memory_reserve();
+#ifndef _WIN32
+    if (runtime_memory_reserve() != 0) {
+        fail("Cannot reserve guest address range.");
+    }
+#endif
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];

@@ -280,6 +280,59 @@ static void StartProfileWriter() {
 }
 #endif
 
+extern "C" void bbgpu_enable_file_log(const char* user_dir) {
+    static bool g_file_log_enabled = false;
+    if (g_file_log_enabled || !bb_env_on("BB_SAVE_LOG")) {
+        return;
+    }
+    // Preserve piped stdout/stderr when an outer launcher (e.g. run.py) already captures output.
+    bool stdout_is_pipe = false;
+#ifdef _WIN32
+    const int out_fd = _fileno(stdout);
+    if (out_fd >= 0) {
+        const intptr_t os_h = _get_osfhandle(out_fd);
+        if (os_h != -1 && GetFileType(reinterpret_cast<HANDLE>(os_h)) == FILE_TYPE_PIPE) {
+            stdout_is_pipe = true;
+        }
+    }
+#else
+    struct stat st{};
+    if (fstat(STDOUT_FILENO, &st) == 0 && S_ISFIFO(st.st_mode)) {
+        stdout_is_pipe = true;
+    }
+#endif
+    if (stdout_is_pipe) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path log_dir =
+        std::filesystem::path(user_dir && user_dir[0] ? user_dir : "user") / "log";
+    std::filesystem::create_directories(log_dir, ec);
+    const std::string log_path = (log_dir / "gintama.log").string();
+    // Verify the log file can be opened before redirecting stdout/stderr so failed opens
+    // never close the existing streams.
+    if (std::FILE* probe = std::fopen(log_path.c_str(), "w")) {
+        std::fclose(probe);
+        if (std::freopen(log_path.c_str(), "w", stdout)) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32
+            if (_fileno(stderr) >= 0) {
+                _dup2(_fileno(stdout), _fileno(stderr));
+            } else {
+                (void)std::freopen(log_path.c_str(), "a", stderr);
+            }
+#else
+            dup2(STDOUT_FILENO, STDERR_FILENO);
+#endif
+            std::setvbuf(stderr, nullptr, _IONBF, 0);
+            g_file_log_enabled = true;
+            std::printf("Logging enabled: %s\n", log_path.c_str());
+        }
+    } else {
+        std::fprintf(stderr, "Logging: could not open %s\n", log_path.c_str());
+    }
+}
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
     BbAffinity::Start();
@@ -299,52 +352,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 #endif
     g_sdk_version = config->sdk_version;
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
-    if (bb_env_on("BB_SAVE_LOG")) {
-        // Preserve piped stdout/stderr when an outer launcher (e.g. run.py) already captures output.
-        bool stdout_is_pipe = false;
-#ifdef _WIN32
-        const int out_fd = _fileno(stdout);
-        if (out_fd >= 0) {
-            const intptr_t os_h = _get_osfhandle(out_fd);
-            if (os_h != -1 && GetFileType(reinterpret_cast<HANDLE>(os_h)) == FILE_TYPE_PIPE) {
-                stdout_is_pipe = true;
-            }
-        }
-#else
-        struct stat st{};
-        if (fstat(STDOUT_FILENO, &st) == 0 && S_ISFIFO(st.st_mode)) {
-            stdout_is_pipe = true;
-        }
-#endif
-        if (!stdout_is_pipe) {
-            std::error_code ec;
-            const std::filesystem::path log_dir =
-                std::filesystem::path(config->user_dir && config->user_dir[0] ? config->user_dir : "user") / "log";
-            std::filesystem::create_directories(log_dir, ec);
-            const std::string log_path = (log_dir / "gintama.log").string();
-            // Verify the log file can be opened before redirecting stdout/stderr so failed opens
-            // never close the existing streams.
-            if (std::FILE* probe = std::fopen(log_path.c_str(), "w")) {
-                std::fclose(probe);
-                if (std::freopen(log_path.c_str(), "w", stdout)) {
-                    std::setvbuf(stdout, nullptr, _IONBF, 0);
-#ifdef _WIN32
-                    if (_fileno(stderr) >= 0) {
-                        _dup2(_fileno(stdout), _fileno(stderr));
-                    } else {
-                        (void)std::freopen(log_path.c_str(), "a", stderr);
-                    }
-#else
-                    dup2(STDOUT_FILENO, STDERR_FILENO);
-#endif
-                    std::setvbuf(stderr, nullptr, _IONBF, 0);
-                    std::printf("Logging enabled: %s\n", log_path.c_str());
-                }
-            } else {
-                std::fprintf(stderr, "Logging: could not open %s\n", log_path.c_str());
-            }
-        }
-    }
+    bbgpu_enable_file_log(config->user_dir);
     Common::ElfInfo::Instance().Set(config->serial ? config->serial : "UNKNOWN",
                                     config->title ? config->title : "", config->sdk_version,
                                     config->psf_attributes);
